@@ -64,6 +64,11 @@ func (j job) fail(state string, cause error) error {
 		return e
 	}
 	n, _ := r.RowsAffected()
+	if download, ok := cause.(*downloadFailure); ok && n == 1 {
+		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'download_detail',?)", j.id, download.detail.json()); e != nil {
+			return e
+		}
+	}
 	codec, blocked := cause.(*codecFailure)
 	if n == 1 && blocked {
 		// The events schema has no detail column. Keep the terminal reason
@@ -80,7 +85,7 @@ func (j job) fail(state string, cause error) error {
 			return e
 		}
 	}
-	if n == 1 && (cause == unsupported || cause == password || blocked || outside) {
+	if n == 1 && (errors.Is(cause, unsupported) || cause == password || blocked || outside) {
 		if _, e = tx.Exec(`UPDATE decisions AS d SET rejection='duplicate_payload'
  WHERE d.acquisition=? AND rejection='' AND NOT EXISTS(SELECT 1 FROM jobs WHERE attempt=d.attempt)
  AND EXISTS(SELECT 1 FROM jobs WHERE acquisition=d.acquisition AND fingerprint=d.fingerprint AND parity=d.parity AND state='failed')`, j.acq); e != nil {

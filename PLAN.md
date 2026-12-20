@@ -44,4 +44,11 @@ Integration boundary: intake.ts has two append paths after rankCandidatesWithRej
 - [x] Fetch the index or the smallest volume first and verify the FileDesc digest before requesting more. Preserve existing article checkpoints when sorting by NZB byte hints. Reuse recovery packets in the metadata volume.
 - [x] Count damaged slices and request additional volumes smallest first until enough distinct valid recovery packets are available. Limit additional decoded volumes to min(source size, 512 MiB), exempt metadata, and record both separately in par2_detail. Use read-only packet views during repair.
 - [x] Record requested files against generated sets over 80 MiB. Test intact and two-slice-damaged sets with and without an index, insufficient packets, and the source-relative budget failure.
-- [ ] Re-trial Bad Day AV1 and a fresh Pickpocket HEVC dispatch under new IDs in the isolated lab. Confirm actual parity traffic and package publication. The previous code also returned early on a matching digest, so capture par2_detail and check the selected FileDesc against the actual source if the trial still enters repair.
+- [x] Trial report confirmed the lazy metadata fetch. Bad Day still failed with a short download. See the download accounting revision below.
+
+## Large-segment download accounting
+
+- [x] Confirm enumeration of 2,566 and 3,072 segments across multiple XML blocks. The Bad Day shortfall is exactly 170 × 768,000 bytes. The old decoder rejected valid CRCs shorter than eight digits. Reproduced locally with a 768,000-byte article and accepted unpadded values without bypassing checksum comparison.
+- [x] Require complete per-file payload counts and contiguous byte coverage before PAR2. Report logical outcomes and failed segment samples via download_detail. Distinguish unavailable articles from corrupt articles and structural assembly failures.
+- [x] Compare a shuffled 3,072-article TLS fixture byte-for-byte after daemon SIGKILL and checkpoint corruption. Confirm a refused subset and a sparse file with all segment numbers stop before parity.
+- [ ] Re-trial Bad Day and Pickpocket with fresh IDs in the isolated lab. For Bad Day, inspect source download_detail for 2,566 completed segments, 1,970,291,327 decoded bytes, zero missing and the unpadded_crc_articles count. Compare against the previous 170-article gap. The trial trailers were unavailable locally, so the poster-specific cause is unconfirmed. Verify AV1 publication and compare the HEVC control with its known-good output.

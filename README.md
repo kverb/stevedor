@@ -63,6 +63,16 @@ echo '{"op":"pause","command_id":"c2","attempt_id":"pick1","revision":2,"generat
 
 The daemon schedules up to ACTIVE_JOBS (1–8, default 3), sharing CONNECTIONS TLS sessions (1–32, default 4) at article boundaries. Repair and packaging each serialize. Upload currently shares the packaging slot. Use a dedicated scratch volume. FREE_BYTES sets the floor in bytes. Admission uses declared sizes and repeated free-space checks. Concurrent jobs can overcommit disk. SQLite commits each synced range. Restarts recheck CRCs or reuse a hash-verified package. Completed scratch is removed after local acknowledgement. The daemon sweeps cancelled and completed scratch each minute and failed scratch after seven days. Expired retries can redownload. Metadata and orphaned remote objects remain until operator review.
 
+### Download completion and diagnosis
+
+Each payload file must have one validated range for every NZB segment, with no overlaps or gaps from byte zero to the yEnc total. The agent rechecks saved ranges on restart. It accepts one to eight hexadecimal CRC digits, including checksums with omitted leading zeroes, and verifies their numeric value. Any supplied whole-file CRC must also match. Missing or invalid payload articles block PAR2, even when the post includes recovery volumes. PAR2 still checks and repairs fully assembled payloads against the independent PAR2 digests.
+
+After retries the agent reports download_missing_articles for unavailable articles, download_corrupt_articles for invalid articles and download_invalid_assembly for inconsistent ranges, lengths or whole-file checksums. A gateway miss remains uncertain. Authentication, resource and transport failures retain their own reasons. Use retry_stage to reuse validated ranges.
+
+Use `stevedor events` to inspect each download_detail event. Its reason field contains JSON with the scratch filename and logical segment counts for that pass. For a completed payload, segments_expected equals segments_resumed plus segments_fetched and segments_missing is zero. Unresolved segments include missing_uncertain, integrity_failures, other_failures and unattempted. The event also includes decoded_bytes, unpadded_crc_articles for newly accepted parts and a sample of up to 32 failed segment numbers. Wire counters include retries. Message-IDs are omitted.
+
+TestLargeDownloadRestart uses 3,072 individually marked ranges in three XML blocks over a TLS fixture. It kills the daemon beyond 2,048 requests, damages one checkpoint, resumes and compares the complete file. TestMissingArticlesStopBeforeParity verifies that three refused articles produce three logical misses and no recovery requests.
+
 ### Supported input
 
 The hls-copy profile accepts a single Matroska title, direct or in one regular RAR entry. It selects by absolute ffprobe index and copies both primary tracks without encoding.

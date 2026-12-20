@@ -136,6 +136,7 @@ func parse(s string) (m manifest, e error) {
 }
 
 type part struct {
+	shortCRC            bool
 	start, total, whole int64
 	data                []byte
 }
@@ -193,8 +194,13 @@ func decode(raw []byte, num int) (p part, err error) {
 			for _, key := range []string{"pcrc32", "crc32"} {
 				if s, ok := f[key]; ok {
 					v, e := strconv.ParseUint(s, 16, 32)
-					if e != nil || len(s) != 8 {
+					// Some posters print the unsigned CRC without leading zeroes.
+					// ParseUint still rejects empty, signed and non-hex values.
+					if e != nil || len(s) > 8 {
 						return p, corrupt
+					}
+					if len(s) < 8 {
+						p.shortCRC = true
 					}
 					if key == "crc32" {
 						p.whole = int64(v)

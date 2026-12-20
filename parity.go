@@ -76,9 +76,6 @@ func (j job) recover(m manifest) error {
 		}
 		defer f.Close()
 		e = j.download(manifest{segments: m.pars[i]}, f)
-		if e == nil {
-			e = j.verify(f, len(m.pars[i]))
-		}
 		st, err := f.Stat()
 		if err != nil {
 			return "", 0, err

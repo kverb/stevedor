@@ -82,9 +82,6 @@ func (j job) run() error {
 	}
 	var source string
 	if !cached {
-		if e = j.stage("download"); e != nil {
-			return e
-		}
 		source, e = j.acquire(m)
 		if e != nil {
 			return e
@@ -153,16 +150,18 @@ func disk(need int64) error {
 	}
 	return nil
 }
-func (j job) download(m manifest, f *os.File) error {
+func (j job) transfer(segments []segment, f *os.File, stats *downloadDetail) error {
 	var todo []segment
 	var estimate int64
-	for _, a := range m.segments {
+	for _, a := range segments {
 		var start, end, crc int64
 		e := db.QueryRow("SELECT start,end,crc FROM parts WHERE job=? AND num=?", j.fileID(), a.Number).Scan(&start, &end, &crc)
 		if e == nil {
 			h := crc32.NewIEEE()
 			n, e := io.Copy(h, io.NewSectionReader(f, start, end-start))
 			if e == nil && n == end-start && int64(h.Sum32()) == crc {
+				stats.Resumed++
+				stats.Decoded += n
 				continue
 			}
 			if _, e = db.Exec("DELETE FROM parts WHERE job=? AND num=?", j.fileID(), a.Number); e != nil {
@@ -182,7 +181,7 @@ func (j job) download(m manifest, f *os.File) error {
 	}
 	count := connections()
 	var mu sync.Mutex
-	var failure, loss error
+	var failure error
 	var wg sync.WaitGroup
 	// Serialize checkpoint validation and writes. Network reads run in parallel.
 	for range min(int(count), len(todo)) {
@@ -253,16 +252,23 @@ func (j job) download(m manifest, f *os.File) error {
 					}
 				}
 				mu.Lock()
-				if len(m.pars) > 0 && (e == missing || e == corrupt) {
-					loss = e
-					mu.Unlock()
-					continue
-				}
+				// Count final article outcomes, not failed attempts. Drain the
+				// payload queue on individual misses so the report is exact.
 				if e == nil {
 					e = j.save(f, a.Number, p)
+					if e == nil {
+						stats.Fetched++
+						stats.Decoded += int64(len(p.data))
+						if p.shortCRC {
+							stats.ShortCRC++
+						}
+					}
 				}
-				if e != nil && failure == nil {
-					failure = e
+				if e != nil {
+					stats.failed(a.Number, e)
+					if failure == nil && (j.slot >= 1024 || e != missing && e != corrupt) {
+						failure = e
+					}
 				}
 				mu.Unlock()
 			}
@@ -270,7 +276,12 @@ func (j job) download(m manifest, f *os.File) error {
 	}
 	wg.Wait()
 	if failure == nil {
-		return loss
+		if stats.Misses > 0 {
+			return missing
+		}
+		if stats.Corrupt > 0 {
+			return corrupt
+		}
 	}
 	return failure
 }
@@ -337,9 +348,15 @@ func (j job) verify(f *os.File, count int) error {
 	if pos != size || info.Size() != size || count != 0 {
 		return corrupt
 	}
+	// Only a fully assembled payload can enter whole-file verification.
+	if j.slot < 1024 {
+		if e = j.stage("verify"); e != nil {
+			return e
+		}
+	}
 	if expected >= 0 {
 		h := crc32.NewIEEE()
-		if _, e = io.Copy(h, f); e != nil {
+		if _, e = io.Copy(h, io.NewSectionReader(f, 0, size)); e != nil {
 			return e
 		}
 		if int64(h.Sum32()) != expected {

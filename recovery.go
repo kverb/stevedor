@@ -66,15 +66,14 @@ func (j job) fetchFile(m manifest, src string) error {
 		return e
 	}
 	defer f.Close()
-	e = j.download(m, f)
-	if e == nil {
-		if e = j.stage("verify"); e != nil {
-			return e
-		}
-		e = j.verify(f, len(m.segments))
-	}
-	if len(m.pars) == 0 || (e != nil && e != missing && e != corrupt) {
+	if e = j.stage("download"); e != nil {
 		return e
+	}
+	if e = j.download(m, f); e != nil {
+		return e
+	}
+	if len(m.pars) == 0 {
+		return nil
 	}
 	return j.recover(m)
 }
