@@ -12,7 +12,7 @@ Implement milestone 1 first as a runnable vertical slice. Keep each milestone in
 
 - Rutter owns discovery, user quality constraints, candidate selection, desired queue order, attempt budgets and the transaction that makes media visible.
 - One agent owns execution, local scheduling, durable SQLite checkpoints, NVMe scratch files, verification, repair, packaging and direct R2 uploads. Keep media out of the Worker. Run as an unprivileged systemd service.
-- Keep the existing static-IP Linode nntp-proxy separate. Give the agent its own gateway credentials. Use authenticated NNTP over verified TLS. The gateway owns upstream credentials, provider ranking, connection pools and failover. Other downloaders continue to share it.
+- Keep the NNTP proxy separate. Give the agent its own gateway credentials. Use authenticated NNTP over verified TLS. The gateway owns upstream credentials, provider ranking, connection pools and failover. Other downloaders continue to share it.
 - Build with CGO_ENABLED=0 for Linux amd64 and arm64. Prefer embedded Go libraries including SQLite. FFmpeg and ffprobe are explicit external media tools. Report versions and capabilities at registration. Avoid mandatory UnRAR, PAR2 executables, FUSE, a broker or a container runtime.
 - Start with a single host and parallel article retrieval. Defer multi-host coordination, distributed HLS packaging and custom codecs.
 
@@ -41,7 +41,7 @@ An acquisition represents one requested title, episode or upgrade. An attempt re
 
 ## Scheduling and storage
 
-Suggested starting limits are 32 gateway connections total, 3 active downloads, 1 repair, 1 packaging job and 4 uploads. Make them configurable. A 50-slot primary provider pool is shared with other clients. The agent has no guaranteed share.
+Suggested starting limits are 32 gateway connections total, 3 active downloads, 1 repair, 1 packaging job and 4 uploads. Make them configurable. Provider pools may be shared with other clients. The agent has no guaranteed share.
 
 Use weighted fair scheduling across jobs at article boundaries with priorities immediate, high, normal, background and idle. Lend spare capacity to active jobs. Bound RAM, subprocess concurrency, retries and write queues. Reserve disk per job for sources, repair, fallback extraction and output before admission. Stop admitting work at a configurable free-space floor. Report resource waits separately from failures. Retain verified source volumes until publication is acknowledged. Expire failed scratch files under a documented retention policy.
 
