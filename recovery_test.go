@@ -53,6 +53,8 @@ func TestRepair(t *testing.T) {
 	}
 }
 
+const splitMedia = "\x1a\x45\xdf\xa3" + "456789"
+
 // Minimal RAR4 store block with header and file CRCs.
 func archive(name string, data []byte, flags uint16) []byte {
 	var buf bytes.Buffer
@@ -82,7 +84,7 @@ func archive(name string, data []byte, flags uint16) []byte {
 	body = append(body, 2)
 	hash := crc32.ChecksumIEEE(data)
 	if flags == 1 {
-		hash = crc32.ChecksumIEEE([]byte("0123456789"))
+		hash = crc32.ChecksumIEEE([]byte(splitMedia))
 	}
 	body = binary.LittleEndian.AppendUint32(body, hash)
 	body = append(body, 0, 0, 0, 0, 20, 0x30)
@@ -118,16 +120,16 @@ func TestRAR(t *testing.T) {
 }
 func TestVirtual(t *testing.T) {
 	fixture(t)
-	if e := os.WriteFile("a.part002.rar", archive("a.mkv", []byte("56789"), 1), 0600); e != nil {
+	if e := os.WriteFile("a.part002.rar", archive("a.mkv", []byte(splitMedia[5:]), 1), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if e := os.WriteFile("a.part001.rar", archive("a.mkv", []byte("01234"), 2), 0600); e != nil {
+	if e := os.WriteFile("a.part001.rar", archive("a.mkv", []byte(splitMedia[:5]), 2), 0600); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := extract("a.part001.rar", "", 2); e != nil {
 		t.Fatal(e)
 	}
-	url, close, e := virtual("a.part001.rar")
+	url, _, close, e := virtual("a.part001.rar")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -136,7 +138,7 @@ func TestVirtual(t *testing.T) {
 		method, r string
 		status    int
 		body      string
-	}{{"HEAD", "", 200, ""}, {"GET", "bytes=2-5", 206, "2345"}, {"GET", "bytes=12-", 416, ""}} {
+	}{{"HEAD", "", 200, ""}, {"GET", "bytes=2-5", 206, splitMedia[2:6]}, {"GET", "bytes=12-", 416, ""}} {
 		req, _ := http.NewRequest(c.method, url, nil)
 		req.Header.Set("Range", c.r)
 		resp, e := http.DefaultClient.Do(req)

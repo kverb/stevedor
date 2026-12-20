@@ -24,27 +24,49 @@ func tool(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd.Env = []string{"LC_ALL=C"}
 	return cmd
 }
+
+func mediaFormat(head []byte) string {
+	if len(head) >= 4 && string(head[:4]) == "\x1a\x45\xdf\xa3" {
+		return "mkv"
+	}
+	if len(head) >= 8 && string(head[4:8]) == "ftyp" {
+		return "mp4"
+	}
+	return ""
+}
+
 func (j job) packageFile(ctx context.Context, src, out string) error {
 	f, e := os.Open(src)
 	if e != nil {
 		return e
 	}
-	var sig [4]byte
-	_, e = io.ReadFull(f, sig[:])
+	var sig [8]byte
+	n, _ := io.ReadFull(f, sig[:])
 	f.Close()
 	protocol := "file"
-	if string(sig[:]) == "Rar!" {
-		url, close, err := virtual(src)
+	container := mediaFormat(sig[:n])
+	if string(sig[:4]) == "Rar!" {
+		url, format, close, err := virtual(src)
 		if err != nil {
 			return err
 		}
 		defer close()
 		src = url
+		container = format
 		protocol = "http,tcp"
-	} else if e != nil || string(sig[:]) != "\x1a\x45\xdf\xa3" {
+	}
+	var demuxer []string
+	switch container {
+	case "mkv":
+		demuxer = []string{"-f", "matroska"}
+	case "mp4":
+		// Auto-detect MP4 in both ffprobe and ffmpeg.
+	default:
 		return unsupported
 	}
-	raw, e := probeJSON(ctx, "-protocol_whitelist", protocol, "-f", "matroska", src)
+	filename := "source." + container
+	input := append([]string{"-protocol_whitelist", protocol}, demuxer...)
+	raw, e := probeJSON(ctx, append(input, src)...)
 	if e != nil {
 		return e
 	}
@@ -67,8 +89,10 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 		return e
 	}
 	video, audio := plan.Kept[0], plan.Kept[1]
-	args := []string{"-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", protocol, "-f", "matroska", "-i", src,
-		"-map", video.mapping(), "-map", audio.mapping(), "-c", "copy"}
+	args := []string{"-nostdin", "-v", "error", "-xerror"}
+	args = append(args, input...)
+	args = append(args, "-i", src,
+		"-map", video.mapping(), "-map", audio.mapping(), "-c", "copy")
 	if video.Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
 	}
@@ -109,7 +133,7 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	if json.Unmarshal(metadata["format"], &format) != nil {
 		return processing
 	}
-	format["filename"] = json.RawMessage(`"source.mkv"`)
+	format["filename"], _ = json.Marshal(filename)
 	metadata["format"], _ = json.Marshal(format)
 	metadata["stream_selection"], _ = json.Marshal(plan)
 	metadata["probe"], e = json.Marshal(packaged)

@@ -11,24 +11,34 @@ import (
 
 // Only expose an entry after the sequential reader has checked the entire
 // archive. Seekable readers omit the checksum wrapper, which requires EOF.
-func virtual(src string) (string, func(), error) {
+func virtual(src string) (string, string, func(), error) {
 	files, e := rar.List(src, rar.SkipCheck, rar.MaxDictionarySize(64<<20))
 	if e != nil || len(files) != 1 {
-		return "", nil, unsupported
+		return "", "", nil, unsupported
 	}
 	entry := files[0]
 	f, e := entry.Open()
 	if e != nil {
-		return "", nil, unsupported
+		return "", "", nil, unsupported
 	}
 	_, ok := f.(io.ReadSeeker)
+	var head [8]byte
+	n, e := io.ReadFull(f, head[:])
 	f.Close()
-	if !ok {
-		return "", nil, unsupported
+	if !ok || (e != nil && e != io.ErrUnexpectedEOF) {
+		return "", "", nil, unsupported
+	}
+	format := mediaFormat(head[:n])
+	if format == "" {
+		return "", "", nil, unsupported
 	}
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
-		return "", nil, e
+		return "", "", nil, e
+	}
+	contentType, name := "video/x-matroska", "video.mkv"
+	if format == "mp4" {
+		contentType, name = "video/mp4", "video.mp4"
 	}
 	path := "/" + rand.Text()
 	server := http.Server{ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 15 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -47,9 +57,9 @@ func virtual(src string) (string, func(), error) {
 			w.WriteHeader(500)
 			return
 		}
-		w.Header().Set("Content-Type", "video/x-matroska")
-		http.ServeContent(w, r, "video.mkv", time.Time{}, reader)
+		w.Header().Set("Content-Type", contentType)
+		http.ServeContent(w, r, name, time.Time{}, reader)
 	})}
 	go server.Serve(l)
-	return "http://" + l.Addr().String() + path, func() { server.Close() }, nil
+	return "http://" + l.Addr().String() + path, format, func() { server.Close() }, nil
 }

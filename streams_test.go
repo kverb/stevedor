@@ -62,6 +62,21 @@ func makeMedia(t *testing.T, video, audio, subs string, coverFirst, cover, dual 
 	}
 }
 
+func TestUnsupportedPackageInput(t *testing.T) {
+	src := t.TempDir() + "/unknown.mp4"
+	if err := os.WriteFile(src, []byte("RIFFxxxxAVI "), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src+".rar", archive("unknown.mp4", []byte("RIFFxxxxAVI "), 0), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{src, src + ".rar"} {
+		if err := (job{}).packageFile(t.Context(), src, t.TempDir()); err != unsupported {
+			t.Fatalf("%s: expected unsupported_format, got %v", src, err)
+		}
+	}
+}
+
 func TestPackaging(t *testing.T) {
 	for _, bin := range []string{"ffmpeg", "ffprobe"} {
 		if _, e := exec.LookPath(bin); e != nil {
@@ -80,6 +95,9 @@ func TestPackaging(t *testing.T) {
 		{"default-audio", "libx264", "aac", "", false, false, true, 0, 2, ""},
 		{"ac3", "libx264", "ac3", "", false, false, false, 0, 1, ""},
 		{"hevc", "libx265", "aac", "", false, false, false, 0, 1, ""},
+		{"hevc-mp4", "libx265", "aac", "", false, false, false, 0, 1, ""},
+		{"rar-hevc-mp4", "libx265", "aac", "", false, false, false, 0, 1, ""},
+		{"rar-hevc-mkv", "libx265", "aac", "", false, false, false, 0, 1, ""},
 		{"hevc-eac3", "libx265", "eac3", "", false, false, false, 0, 1, ""},
 		{"av1-aac", "libaom-av1", "aac", "", false, false, false, 0, 1, ""},
 		{"hevc-truehd", "libx265", "truehd", "", false, false, false, 0, 1, ""},
@@ -92,13 +110,24 @@ func TestPackaging(t *testing.T) {
 			fixture(t)
 			t.Setenv("S3_ENDPOINT", "")
 			makeMedia(t, tc.video, tc.audio, tc.subs, tc.first, tc.cover, tc.dual)
+			src := "sample.mkv"
+			if strings.HasSuffix(tc.name, "-mp4") {
+				src = "sample.mp4"
+				if out, err := exec.Command("ffmpeg", "-v", "error", "-i", "sample.mkv", "-c", "copy", "-tag:v", "hev1", src).CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+			}
 			c := assign()
 			c.Alternatives = []candidate{{Attempt: "other", NZB: strings.ReplaceAll(nzb, "host", "different"), Eligible: true}}
 			accept(t, c)
 			// Simulate a restart with the two verified ranges already on disk.
-			data, e := os.ReadFile("sample.mkv")
+			data, e := os.ReadFile(src)
 			if e != nil {
 				t.Fatal(e)
+			}
+			// The extensionless source cannot trigger media's .rar extraction retry.
+			if strings.HasPrefix(tc.name, "rar-") {
+				data = archive(src, data, 0)
 			}
 			if e = os.MkdirAll("scratch/1", 0700); e != nil {
 				t.Fatal(e)
@@ -188,12 +217,22 @@ func TestPackaging(t *testing.T) {
 				t.Fatal(p)
 			}
 			var pkg struct {
+				Streams []struct {
+					Tag string `json:"codec_tag_string"`
+				}
+				Format    struct{ Filename string }
 				Selection streamPlan `json:"stream_selection"`
 				Probe     json.RawMessage
 			}
 			metadata, e := os.ReadFile("objects/" + m.Prefix + "package.json")
 			if e != nil || json.Unmarshal(metadata, &pkg) != nil || !reflect.DeepEqual(pkg.Selection, p) || !reflect.DeepEqual(pkg.Probe, m.Probe) {
 				t.Fatalf("package and publication disagree: %v", e)
+			}
+			if want := strings.Replace(src, "sample", "source", 1); pkg.Format.Filename != want {
+				t.Fatalf("expected %s, got %s", want, pkg.Format.Filename)
+			}
+			if src == "sample.mp4" && (len(pkg.Streams) != 2 || pkg.Streams[0].Tag != "hev1") {
+				t.Fatalf("expected hev1 input, got %+v", pkg.Streams)
 			}
 			var normal struct {
 				Streams []struct{ Kind, Codec string }
