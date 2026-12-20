@@ -27,6 +27,7 @@ type segment struct {
 	ID     string `xml:",chardata"`
 }
 type manifest struct {
+	parityIndexes  int
 	segments       []segment
 	volumes, pars  [][]segment
 	digest, parity string
@@ -99,6 +100,7 @@ func parse(s string) (m manifest, e error) {
 			if strings.Contains(strings.ToLower(file.Subject), ".vol") {
 				m.pars = append(m.pars, file.Parts)
 			} else {
+				m.parityIndexes++
 				m.pars = append([][]segment{file.Parts}, m.pars...)
 			}
 		} else if match := volumePattern.FindStringSubmatch(file.Subject); match != nil {

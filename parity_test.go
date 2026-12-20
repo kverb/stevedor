@@ -53,6 +53,24 @@ func TestParityToPublication(t *testing.T) {
 			if e := os.MkdirAll("scratch/1", 0700); e != nil {
 				t.Fatal(e)
 			}
+			// A separate 20 MB recovery volume needs a source at least that
+			// large under the source-relative budget. Add a Matroska attachment.
+			if damaged {
+				f, e := os.Create("padding.bin")
+				if e != nil {
+					t.Fatal(e)
+				}
+				if e = f.Truncate(21 << 20); e != nil {
+					t.Fatal(e)
+				}
+				f.Close()
+				if out, e := exec.Command("ffmpeg", "-v", "error", "-i", "sample.mkv", "-map", "0", "-c", "copy", "-attach", "padding.bin", "-metadata:s:t:0", "mimetype=application/octet-stream", "padded.mkv").CombinedOutput(); e != nil {
+					t.Fatalf("%s %v", out, e)
+				}
+				if e = os.Rename("padded.mkv", "sample.mkv"); e != nil {
+					t.Fatal(e)
+				}
+			}
 			s, e := par2.Create([]string{"sample.mkv"}, 10_000_000, 0, 2, "test")
 			if e != nil {
 				t.Fatal(e)
@@ -136,7 +154,7 @@ func TestParityEnvelope(t *testing.T) {
 			if e = os.WriteFile("index.par2", index.Bytes(), 0600); e != nil {
 				t.Fatal(e)
 			}
-			e = checkParity(".", []string{"index.par2"}, &parityFailure{Bytes: int64(index.Len())})
+			e = checkPostedParity("index.par2", int64(index.Len()))
 			if tc.limit == "" {
 				if e != nil {
 					t.Fatal(e)
@@ -162,9 +180,10 @@ func TestParityEnvelope(t *testing.T) {
 }
 
 func TestParityBudget(t *testing.T) {
-	j := job{slot: 1025, parityBytes: 1 << 20}
-	e := j.save(nil, 1, part{total: maxParityBytes - j.parityBytes + 1})
-	if d, ok := e.(*parityFailure); !ok || d.Limit != "cumulative_bytes" || d.Bytes != maxParityBytes+1 {
+	remaining := int64(maxParityBytes - 1<<20)
+	j := job{slot: 1025, parityRemaining: &remaining}
+	e := j.save(nil, 1, part{total: remaining + 1})
+	if d, ok := e.(*parityFailure); !ok || d.Limit != "fetched_for_repair" || d.Requested != remaining+1 {
 		t.Fatal(e)
 	}
 }
@@ -196,7 +215,7 @@ func TestMaxRepairSlice(t *testing.T) {
 	if e = os.WriteFile("source", make([]byte, len(good)), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if e = checkParity(".", []string{"large.par2"}, &parityFailure{Bytes: st.Size()}); e != nil {
+	if e = checkPostedParity("large.par2", st.Size()); e != nil {
 		t.Fatal(e)
 	}
 	got, e := os.ReadFile("source")
@@ -257,4 +276,29 @@ func TestTrialParityGeometry(t *testing.T) {
 	if e = repair(".", s); e != nil {
 		t.Fatal(e)
 	}
+}
+
+func checkPostedParity(path string, size int64) error {
+	return verifyAndRecover(".", manifest{pars: [][]segment{{}}}, func(int, *int64) (string, int64, error) { return path, size, nil })
+}
+func describeParity(s *par2.Set) parityFailure {
+	d := parityFailure{SliceSize: s.SliceSize, Files: len(s.Files), Packets: len(s.Recovery)}
+	if len(s.Files) == 1 {
+		d.FileSize = s.Files[0].Size
+		d.Slices = len(s.Files[0].Slices)
+	}
+	return d
+}
+
+// Exercise the same guards and solver on library-generated in-memory sets.
+func repair(dir string, s *par2.Set) error {
+	p := paritySet{set: s, detail: describeParity(s)}
+	needed, e := p.inspect(dir)
+	if e != nil || needed == 0 {
+		return e
+	}
+	if len(s.Recovery) < needed {
+		return insufficient
+	}
+	return p.restore(dir)
 }

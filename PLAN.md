@@ -28,7 +28,7 @@ Integration boundary: intake.ts has two append paths after rankCandidatesWithRej
 ## PAR2 slice-size revision
 
 - [x] Verify one nonempty source up to 256 GiB via streaming whole-file MD5. Accept any positive multiple-of-four slice size with exactly ceil(file size / slice size) records, at most 32,768. Limit repair to 64 MiB slices. Recheck repaired slices and whole-file digest.
-- [x] Allow at most 64 posted parity files, 80 MiB cumulative parity per recovery pass and 256 recovery packets per parsed set, each one full slice with exponent below 65,535. Serialize parsing and repair. Report par2_unsupported with par2_detail through the existing event schema.
+- [x] Allow at most 64 posted parity files, 256 recovery packets per parsed set, each one full slice with exponent below 65,535. Serialize repair. See the lazy fetch revision below for the current byte budget. Report par2_unsupported with par2_detail through the existing event schema.
 - [x] Local fixtures cover 10,000,000-byte slices through publication, intact and damaged payloads, a 20 MB recovery volume, exact 64 MiB repair, larger verify-only slices, multiple targets and invalid metadata.
 - [x] Owner confirmed both H.264 examples succeeded in the lab after the PAR2 fix. Keep Southern Charm and Midnight Diner as regression controls.
 
@@ -38,3 +38,10 @@ Integration boundary: intake.ts has two append paths after rankCandidatesWithRej
 - [x] Probe the generated fMP4 VOD playlist, verify avc1, hvc1 or av01 and the actual audio codec, and include normalized output probe data and observed tags in the manifests. No audio or video encode fallback.
 - [x] Generate HEVC with E-AC-3, TrueHD, DTS and AAC plus ASS and PNG, AV1 with AAC, and negative VP9/Opus and H.264/Opus cases. FFmpeg 7.0.2 accepted TrueHD with experimental MP4 muxing enabled.
 - [ ] Confirm the trial host's FFmpeg capabilities and client playback across codecs before the global backend switch. The switch and live Rutter integration remain separate work.
+
+## Lazy PAR2 volume retrieval
+
+- [x] Fetch the index or the smallest volume first and verify the FileDesc digest before requesting more. Preserve existing article checkpoints when sorting by NZB byte hints. Reuse recovery packets in the metadata volume.
+- [x] Count damaged slices and request additional volumes smallest first until enough distinct valid recovery packets are available. Limit additional decoded volumes to min(source size, 512 MiB), exempt metadata, and record both separately in par2_detail. Use read-only packet views during repair.
+- [x] Record requested files against generated sets over 80 MiB. Test intact and two-slice-damaged sets with and without an index, insufficient packets, and the source-relative budget failure.
+- [ ] Re-trial Bad Day AV1 and a fresh Pickpocket HEVC dispatch under new IDs in the isolated lab. Confirm actual parity traffic and package publication. The previous code also returned early on a matching digest, so capture par2_detail and check the selected FileDesc against the actual source if the trial still enters repair.

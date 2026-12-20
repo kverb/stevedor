@@ -5,23 +5,31 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 
 	"github.com/joamag/parchive-go/par2"
 )
 
-// Serialize Parse as well as RepairWith. Parse can hold input, packet bodies
-// and copied recovery data (3 * 80 MiB). The solver holds R recovery slices,
-// D <= R right-hand sides and one source buffer. Solutions reuse the RHS.
-// (R+D+1)*sliceSize <= 2*80+64 = 224 MiB, or 3*64 MiB at maximum
-// slice size. These are payload bounds, excluding metadata and GC overhead.
+// The metadata file is exempt. Additional volumes are limited to
+// min(source size, 512 MiB) of decoded files. Retained repair payload is
+// bounded by those bytes; any recovery in the metadata file is separate.
+// Read-only mappings avoid heap copies of both. With R usable packets and
+// D damaged slices, the solver's live payload is (R+D+1)*sliceSize:
+// R file-backed slices, D copied right-hand sides and one working slice.
+// D <= R. Serialize the solver; GOMEMLIMIT is a soft heap target.
 const (
-	maxParityBytes     = 80 << 20
+	maxParityBytes     = 512 << 20
 	maxRepairSlice     = 64 << 20
 	maxRecoveryPackets = 256
 	maxSourceSlices    = 32768
 )
 
 type parityFailure struct {
+	Metadata  int64  `json:"metadata_bytes"`
+	Fetched   int64  `json:"fetched_for_repair"`
+	Budget    int64  `json:"budget"`
+	Damaged   int64  `json:"damaged_bytes"`
+	Requested int64  `json:"requested_bytes,omitempty"`
 	Limit     string `json:"limit"`
 	SliceSize uint64 `json:"slice_size"`
 	Files     int    `json:"file_count"`
@@ -33,48 +41,85 @@ type parityFailure struct {
 
 func (*parityFailure) Error() string { return "par2_unsupported" }
 
-func describeParity(s *par2.Set) parityFailure {
-	d := parityFailure{SliceSize: s.SliceSize, Files: len(s.Files), Packets: len(s.Recovery)}
-	if len(s.Files) == 1 {
-		d.FileSize = s.Files[0].Size
-		d.Slices = len(s.Files[0].Slices)
+// Sort request order only. File IDs, paths and checkpoints must still refer
+// to the same NZB entries across upgrades and restarts.
+func (m manifest) parityOrder() []int {
+	sizes := make([]int64, len(m.pars))
+	order := make([]int, len(sizes))
+	for i, parts := range m.pars {
+		order[i] = i
+		for _, a := range parts {
+			sizes[i] += int64(a.Bytes)
+		}
 	}
-	return d
+	sort.SliceStable(order, func(a, b int) bool {
+		i, k := order[a], order[b]
+		if (i < m.parityIndexes) != (k < m.parityIndexes) {
+			return i < m.parityIndexes
+		}
+		return sizes[i] < sizes[k]
+	})
+	return order
 }
 
-func (j job) recover(files [][]segment, loss error) error {
-	var paths []string
-	var observed parityFailure
-	for i, parts := range files {
-		sub := j
-		sub.slot = 1024 + i
-		sub.parityBytes = observed.Bytes
+func (j job) recover(m manifest) error {
+	if e := j.stage("par2_verify"); e != nil {
+		return e
+	}
+	return verifyAndRecover(j.dir, m, func(i int, remaining *int64) (string, int64, error) {
+		j.slot = 1024 + i
+		j.parityRemaining = remaining
 		path := fmt.Sprintf("%s/%d.par2", j.dir, i)
 		f, e := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 		if e != nil {
-			return e
+			return "", 0, e
 		}
-		e = sub.download(manifest{segments: parts}, f)
+		defer f.Close()
+		e = j.download(manifest{segments: m.pars[i]}, f)
 		if e == nil {
-			e = sub.verify(f, len(parts))
+			e = j.verify(f, len(m.pars[i]))
 		}
-		st, statErr := f.Stat()
-		f.Close()
-		if statErr != nil {
-			return statErr
+		st, err := f.Stat()
+		if err != nil {
+			return "", 0, err
 		}
-		// Count partial/damaged files too, including checkpoints from earlier runs.
-		observed.Bytes += st.Size()
+		return path, st.Size(), e
+	})
+}
+
+type fetchParity func(slot int, remaining *int64) (path string, size int64, err error)
+
+func verifyAndRecover(dir string, m manifest, fetch fetchParity) error {
+	var p paritySet
+	defer p.close()
+	d := &p.detail
+	var needed int
+	for _, i := range m.parityOrder() {
+		metadata := p.set == nil
+		var remaining *int64
+		if !metadata {
+			left := d.Budget - d.Fetched
+			if left <= 0 {
+				return p.reject("fetched_for_repair")
+			}
+			remaining = &left
+		}
+		path, size, e := fetch(i, remaining)
+		d.Bytes += size
+		if metadata {
+			d.Metadata += size
+		} else {
+			d.Fetched += size
+		}
 		if rejected, ok := e.(*parityFailure); ok {
-			observed.Bytes = max(observed.Bytes, rejected.Bytes)
+			d.Requested = rejected.Requested
+			return p.reject(rejected.Limit)
 		}
-		if observed.Bytes > maxParityBytes {
-			observed.Limit = "cumulative_bytes"
-			return &observed
+		if d.Fetched > d.Budget {
+			return p.reject("fetched_for_repair")
 		}
 		if e == unsupported {
-			observed.Limit = "article_name"
-			return &observed
+			return p.reject("article_name")
 		}
 		if e == missing || e == corrupt {
 			continue
@@ -82,102 +127,95 @@ func (j job) recover(files [][]segment, loss error) error {
 		if e != nil {
 			return e
 		}
-		paths = append(paths, path)
-		if e = j.stage("par2_verify"); e != nil {
+		if e = p.load(path); e == insufficient {
+			continue
+		} else if e != nil {
 			return e
 		}
-		e = checkParity(j.dir, paths, &observed)
-		if e != insufficient {
-			return e
+		if metadata {
+			needed, e = p.inspect(dir)
+			if e != nil || needed == 0 {
+				return e
+			}
+		}
+		if len(p.set.Recovery) >= needed {
+			return p.restore(dir)
 		}
 	}
-	if loss != nil {
-		return loss
+	if p.set == nil {
+		return p.reject("metadata")
 	}
-	return insufficient
+	return p.reject("recovery_packets_insufficient")
 }
 
-func checkParity(dir string, paths []string, observed *parityFailure) error {
-	if observed.Bytes > maxParityBytes {
-		observed.Limit = "cumulative_bytes"
-		return observed
-	}
-	repairSlot.Lock()
-	defer repairSlot.Unlock()
-	set, e := par2.Parse(paths...)
-	if e != nil {
-		return insufficient
-	}
-	total := observed.Bytes
-	*observed = describeParity(set)
-	observed.Bytes = total
-	e = repair(dir, set)
-	if rejected, ok := e.(*parityFailure); ok {
-		rejected.Bytes = observed.Bytes
-	}
-	return e
-}
-
-func repair(dir string, s *par2.Set) error {
-	detail := describeParity(s)
-	reject := func(limit string) error { detail.Limit = limit; return &detail }
+// Verify and count bad slices once. No network reads while holding the
+// solver slot. A partial final slice still needs one full recovery packet.
+func (p *paritySet) inspect(dir string) (int, error) {
+	s := p.set
 	if len(s.Files) != 1 {
-		return reject("file_count")
+		return 0, p.reject("file_count")
 	}
 	d := s.Files[0]
-
 	if s.SliceSize == 0 || s.SliceSize%4 != 0 {
-		return reject("slice_alignment")
+		return 0, p.reject("slice_alignment")
 	}
 	if d.Size == 0 || d.Size > 256<<30 {
-		return reject("file_size")
+		return 0, p.reject("file_size")
 	}
-	// Avoid overflow even for a malicious uint64 slice size.
+	p.detail.Budget = min(int64(d.Size), maxParityBytes)
 	if len(d.Slices) > maxSourceSlices || uint64(len(d.Slices)) != 1+(d.Size-1)/s.SliceSize {
-		return reject("slice_count")
+		return 0, p.reject("slice_count")
 	}
 	if len(s.Recovery) > maxRecoveryPackets {
-		return reject("recovery_packets")
+		return 0, p.reject("recovery_packets")
 	}
 	for exp, b := range s.Recovery {
 		if exp >= 65535 || uint64(len(b)) != s.SliceSize {
-			return reject("recovery_packet")
+			return 0, p.reject("recovery_packet")
 		}
-		detail.Bytes += int64(len(b))
-	}
-	if detail.Bytes > maxParityBytes {
-		return reject("cumulative_bytes")
 	}
 	d.Name = "source"
-	// The PAR2 FileDesc digest covers the exact unpadded payload. Verify it
-	// before invoking the library, which allocates an entire declared slice
-	// even for an aligned scan. Never allocate or hash untrusted tail padding.
 	ok, e := matchesSource(dir, d)
 	if e != nil || ok {
-		return e
+		return 0, e
 	}
 	if s.SliceSize > maxRepairSlice {
-		return reject("repair_slice_size")
+		return 0, p.reject("repair_slice_size")
 	}
-	opts := par2.Options{NoScan: true}
-	status, e := s.VerifyWith(dir, opts)
-	if e != nil || status[0].OK {
-		return corrupt
+	repairSlot.Lock()
+	defer repairSlot.Unlock()
+	status, e := s.VerifyWith(dir, par2.Options{NoScan: true})
+	if e != nil {
+		return 0, e
 	}
-	if len(status[0].Damaged) > len(s.Recovery) {
-		return insufficient
+	if status[0].OK {
+		return 0, corrupt
 	}
-	if e = disk(int64(d.Size)); e != nil {
+	count := len(status[0].Damaged)
+	p.detail.Damaged = int64(count) * int64(s.SliceSize)
+	if count == 0 {
+		return 0, p.reject("source_length")
+	}
+	return count, nil
+}
+
+func (p *paritySet) restore(dir string) error {
+	repairSlot.Lock()
+	defer repairSlot.Unlock()
+	s := p.set
+	d := s.Files[0]
+	if e := disk(int64(d.Size)); e != nil {
 		return e
 	}
-	if e = s.RepairWith(dir, opts); e != nil {
-		return insufficient
+	opts := par2.Options{NoScan: true}
+	if e := s.RepairWith(dir, opts); e != nil {
+		return p.reject("repair_failed")
 	}
-	status, e = s.VerifyWith(dir, opts)
+	status, e := s.VerifyWith(dir, opts)
 	if e != nil || !status[0].OK {
 		return corrupt
 	}
-	ok, e = matchesSource(dir, d)
+	ok, e := matchesSource(dir, d)
 	if e != nil {
 		return e
 	}

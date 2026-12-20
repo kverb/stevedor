@@ -15,7 +15,7 @@ import (
 )
 
 type job struct {
-	parityBytes                    int64 // earlier files in this recovery pass
+	parityRemaining                *int64 // decoded bytes left for this repair volume, nil for metadata
 	slot                           int
 	id, gen                        int
 	attempt, acq, nzb, dir, prefix string
@@ -275,8 +275,8 @@ func (j job) download(m manifest, f *os.File) error {
 	return failure
 }
 func (j job) save(f *os.File, num int, p part) error {
-	if j.slot >= 1024 && p.total > maxParityBytes-j.parityBytes {
-		return &parityFailure{Limit: "cumulative_bytes", Bytes: j.parityBytes + p.total}
+	if j.parityRemaining != nil && p.total > *j.parityRemaining {
+		return &parityFailure{Limit: "fetched_for_repair", Requested: p.total}
 	}
 	var bad int
 	end := p.start + int64(len(p.data))

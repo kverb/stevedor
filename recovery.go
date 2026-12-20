@@ -76,7 +76,7 @@ func (j job) fetchFile(m manifest, src string) error {
 	if len(m.pars) == 0 || (e != nil && e != missing && e != corrupt) {
 		return e
 	}
-	return j.recover(m.pars, e)
+	return j.recover(m)
 }
 func extract(src, dst string, expected int) (string, error) {
 	r, e := rar.OpenReader(src, rar.MaxDictionarySize(64<<20))
