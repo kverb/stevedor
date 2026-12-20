@@ -44,15 +44,9 @@ func packageFile(ctx context.Context, src, out string) error {
 	} else if e != nil || string(sig[:]) != "\x1a\x45\xdf\xa3" {
 		return unsupported
 	}
-	cmd := tool(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", protocol, "-f", "matroska", "-show_streams", "-show_format", "-of", "json", src)
-	pipe, e := cmd.StdoutPipe()
-	if e != nil || cmd.Start() != nil {
-		return processing
-	}
-	raw, e := io.ReadAll(io.LimitReader(pipe, 1<<20))
-	pipe.Close()
-	if cmd.Wait() != nil || e != nil {
-		return processing
+	raw, e := probeJSON(ctx, "-protocol_whitelist", protocol, "-f", "matroska", src)
+	if e != nil {
+		return e
 	}
 	var probe struct {
 		Streams []sourceStream
@@ -72,14 +66,34 @@ func packageFile(ctx context.Context, src, out string) error {
 	if e = os.MkdirAll(out, 0700); e != nil {
 		return e
 	}
-	args := []string{"-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", protocol, "-f", "matroska", "-i", src, "-map", plan.Kept[0].mapping(), "-map", plan.Kept[1].mapping(), "-c", "copy", "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out + "/seg%05d.m4s", "-y", out + "/playlist.m3u8"}
+	video, audio := plan.Kept[0], plan.Kept[1]
+	args := []string{"-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", protocol, "-f", "matroska", "-i", src,
+		"-map", video.mapping(), "-map", audio.mapping(), "-c", "copy"}
+	if video.Codec == "hevc" {
+		args = append(args, "-tag:v", "hvc1")
+	}
+	if audio.Codec == "truehd" {
+		// FFmpeg 7 marks the MP4 TrueHD sample entry experimental.
+		args = append(args, "-strict", "-2")
+	}
+	args = append(args, "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out+"/seg%05d.m4s", "-y", out+"/playlist.m3u8")
 	// All outputs share the same demux pass, including virtual RAR sources.
 	for _, sub := range plan.Sidecars {
 		args = append(args, "-map", sub.mapping(), "-c:s", "webvtt", "-f", "webvtt", out+"/"+sub.Name)
 	}
-	cmd = tool(ctx, "ffmpeg", args...)
+	cmd := tool(ctx, "ffmpeg", args...)
+	var diagnostic muxDiagnostic
+	cmd.Stderr = &diagnostic
 	if cmd.Run() != nil {
-		return processing
+		return diagnostic.failure(plan)
+	}
+	if _, e = files(out, duration); e != nil {
+		return e
+	}
+	packaged, e := probePackage(ctx, out, &plan)
+	if e != nil {
+		return e
 	}
 	// Keep ffprobe's streams array intact for existing readers.
 	var metadata map[string]json.RawMessage
@@ -93,6 +107,10 @@ func packageFile(ctx context.Context, src, out string) error {
 	format["filename"] = json.RawMessage(`"source.mkv"`)
 	metadata["format"], _ = json.Marshal(format)
 	metadata["stream_selection"], _ = json.Marshal(plan)
+	metadata["probe"], e = json.Marshal(packaged)
+	if e != nil {
+		return processing
+	}
 	raw, e = json.Marshal(metadata)
 	if e != nil {
 		return processing
@@ -100,8 +118,7 @@ func packageFile(ctx context.Context, src, out string) error {
 	if e = os.WriteFile(out+"/package.json", raw, 0600); e != nil {
 		return e
 	}
-	_, e = files(out, duration)
-	return e
+	return nil
 }
 func files(dir string, duration float64) ([]string, error) {
 	b, e := os.ReadFile(dir + "/playlist.m3u8")

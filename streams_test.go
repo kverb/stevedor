@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -27,6 +28,12 @@ func makeMedia(t *testing.T, video, audio, subs string, coverFirst, cover, dual 
 		args = append(args, "-map", "2:0")
 	}
 	args = append(args, "-map", "0:0", "-map", "1:0", "-c:v", video, "-threads", "1", "-c:a", audio)
+	if audio == "truehd" || audio == "dca" {
+		args = append(args, "-ar", "48000", "-ac", "2", "-strict", "-2")
+	}
+	if video == "libaom-av1" {
+		args = append(args, "-cpu-used", "8", "-strict", "-2")
+	}
 	if video == "libx265" {
 		args = append(args, "-x265-params", "pools=none:frame-threads=1:log-level=error")
 	}
@@ -71,8 +78,15 @@ func TestPackaging(t *testing.T) {
 		{"subrip-cover", "libx264", "aac", "subrip", false, true, false, 0, 1, ""},
 		{"cover-first", "libx264", "aac", "", true, true, false, 1, 2, ""},
 		{"default-audio", "libx264", "aac", "", false, false, true, 0, 2, ""},
-		{"ac3", "libx264", "ac3", "", false, false, false, 0, 1, "unsupported_audio_codec"},
-		{"hevc", "libx265", "aac", "", false, false, false, 0, 1, "unsupported_video_codec"},
+		{"ac3", "libx264", "ac3", "", false, false, false, 0, 1, ""},
+		{"hevc", "libx265", "aac", "", false, false, false, 0, 1, ""},
+		{"hevc-eac3", "libx265", "eac3", "", false, false, false, 0, 1, ""},
+		{"av1-aac", "libaom-av1", "aac", "", false, false, false, 0, 1, ""},
+		{"hevc-truehd", "libx265", "truehd", "", false, false, false, 0, 1, ""},
+		{"hevc-dts", "libx265", "dca", "", false, false, false, 0, 1, ""},
+		{"hevc-ass-cover", "libx265", "aac", "ass", false, true, false, 0, 1, ""},
+		{"vp9-opus", "libvpx-vp9", "libopus", "", false, false, false, 0, 1, "unsupported_video_codec"},
+		{"h264-opus", "libx264", "libopus", "", false, false, false, 0, 1, "unsupported_audio_codec"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture(t)
@@ -111,9 +125,9 @@ func TestPackaging(t *testing.T) {
 				}
 				var detail, next, reason string
 				e = db.QueryRow("SELECT reason FROM events WHERE kind='codec_detail'").Scan(&detail)
-				codec := "ac3"
-				if tc.video == "libx265" {
-					codec = "hevc"
+				codec := "opus"
+				if tc.video == "libvpx-vp9" {
+					codec = "vp9"
 				}
 				if e != nil || !strings.Contains(detail, codec) {
 					t.Fatal(detail, e)
@@ -164,8 +178,38 @@ func TestPackaging(t *testing.T) {
 					t.Fatal(string(b), e)
 				}
 			}
-			out, e := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,sample_rate", "-of", "csv=p=0", "objects/"+m.Prefix+"playlist.m3u8").CombinedOutput()
-			if e != nil || !strings.Contains(string(out), "h264") || !strings.Contains(string(out), "aac") || (tc.dual && !strings.Contains(string(out), "48000")) {
+			video := map[string]string{"libx264": "h264", "libx265": "hevc", "libaom-av1": "av1"}[tc.video]
+			audio := tc.audio
+			if audio == "dca" {
+				audio = "dts"
+			}
+			tag := map[string]string{"h264": "avc1", "hevc": "hvc1", "av1": "av01"}[video]
+			if p.Kept[0].Codec != video || p.Kept[0].Tag != tag || p.Kept[1].Codec != audio {
+				t.Fatal(p)
+			}
+			var pkg struct {
+				Selection streamPlan `json:"stream_selection"`
+				Probe     json.RawMessage
+			}
+			metadata, e := os.ReadFile("objects/" + m.Prefix + "package.json")
+			if e != nil || json.Unmarshal(metadata, &pkg) != nil || !reflect.DeepEqual(pkg.Selection, p) || !reflect.DeepEqual(pkg.Probe, m.Probe) {
+				t.Fatalf("package and publication disagree: %v", e)
+			}
+			var normal struct {
+				Streams []struct{ Kind, Codec string }
+			}
+			if json.Unmarshal(m.Probe, &normal) != nil || len(normal.Streams) != 2 || normal.Streams[0].Kind != "video" || normal.Streams[0].Codec != video || normal.Streams[1].Kind != "audio" || normal.Streams[1].Codec != audio {
+				t.Fatalf("wrong probe: %s", m.Probe)
+			}
+			out, e := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,codec_tag_string,sample_rate", "-of", "json", "objects/"+m.Prefix+"playlist.m3u8").CombinedOutput()
+			var got struct {
+				Streams []struct {
+					Codec string `json:"codec_name"`
+					Tag   string `json:"codec_tag_string"`
+					Rate  string `json:"sample_rate"`
+				}
+			}
+			if e != nil || json.Unmarshal(out, &got) != nil || len(got.Streams) != 2 || got.Streams[0].Codec != video || got.Streams[0].Tag != tag || got.Streams[1].Codec != audio || (tc.dual && got.Streams[1].Rate != "48000") {
 				t.Fatal(string(out), e)
 			}
 		})
@@ -179,5 +223,41 @@ func TestStreamSelection(t *testing.T) {
 	p, e := selectStreams(streams)
 	if e != nil || p.Kept[0].Index != 7 || p.Kept[1].Index != 3 || len(p.Dropped) != 4 || p.Dropped[0].Reason != "cover_art" || p.Dropped[2].Reason != "image_subtitle" || p.Dropped[3].Reason != "image_subtitle" || len(p.Sidecars) != 2 || p.Sidecars[0].Name != "sub-10.vtt" {
 		t.Fatal(p, e)
+	}
+}
+
+func TestMixedCodecSelection(t *testing.T) {
+	streams := []sourceStream{
+		{Index: 0, Type: "video", Codec: "vp9"},
+		{Index: 1, Type: "video", Codec: "av1"},
+		{Index: 2, Type: "video", Codec: "hevc"},
+		{Index: 3, Type: "audio", Codec: "opus"},
+		{Index: 4, Type: "audio", Codec: "dts"},
+		{Index: 5, Type: "audio", Codec: "aac"},
+		{Index: 6, Type: "audio", Codec: "eac3"},
+	}
+	streams[3].Disposition.Default = 1
+	for _, want := range []int{4, 6} {
+		if want == 6 {
+			streams[6].Disposition.Default = 1
+		}
+		plan, e := selectStreams(streams)
+		if e != nil || plan.Kept[0].Index != 1 || plan.Kept[1].Index != want || len(plan.Dropped) != 5 {
+			t.Fatal(plan, e)
+		}
+	}
+}
+
+func TestMuxDiagnostic(t *testing.T) {
+	plan := streamPlan{Kept: []track{{Role: "video", Codec: "hevc"}, {Role: "audio", Codec: "truehd"}}}
+	for _, text := range []string{"Could not find tag for codec truehd in stream #1, codec not currently supported in container", "truehd in MP4 support is experimental, add '-strict -2' if you want to use it."} {
+		d := muxDiagnostic(text)
+		e, ok := d.failure(plan).(*codecFailure)
+		if !ok || e.Error() != "unsupported_audio_codec" || !reflect.DeepEqual(e.found, []string{"truehd"}) {
+			t.Fatal(e)
+		}
+	}
+	if muxDiagnostic("No space left on device").failure(plan) != processing {
+		t.Fatal("misclassified processing error")
 	}
 }

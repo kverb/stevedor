@@ -13,14 +13,15 @@ type object struct {
 	Bytes  int64  `json:"bytes"`
 }
 type output struct {
-	Streams     streamPlan `json:"streams"`
-	Agent       string     `json:"agent_id"`
-	Attempt     string     `json:"attempt_id"`
-	Acquisition string     `json:"acquisition_id"`
-	Generation  int        `json:"generation"`
-	Fingerprint string     `json:"release_fingerprint"`
-	Prefix      string     `json:"prefix"`
-	Files       []object   `json:"files"`
+	Probe       json.RawMessage `json:"probe,omitempty"`
+	Streams     streamPlan      `json:"streams"`
+	Agent       string          `json:"agent_id"`
+	Attempt     string          `json:"attempt_id"`
+	Acquisition string          `json:"acquisition_id"`
+	Generation  int             `json:"generation"`
+	Fingerprint string          `json:"release_fingerprint"`
+	Prefix      string          `json:"prefix"`
+	Files       []object        `json:"files"`
 }
 
 func (j job) seal(dir string) error {
@@ -30,7 +31,8 @@ func (j job) seal(dir string) error {
 	}
 	var p struct {
 		Format    struct{ Duration string }
-		Selection streamPlan `json:"stream_selection"`
+		Probe     json.RawMessage `json:"probe"`
+		Selection streamPlan      `json:"stream_selection"`
 	}
 	if json.Unmarshal(raw, &p) != nil {
 		return processing
@@ -54,7 +56,7 @@ func (j job) seal(dir string) error {
 		sidecars = append(sidecars, sub.Name)
 	}
 	names = append(sidecars, names...)
-	m := output{Streams: p.Selection, Agent: os.Getenv("AGENT_ID"), Attempt: j.attempt, Acquisition: j.acq, Generation: j.gen, Prefix: j.prefix}
+	m := output{Probe: p.Probe, Streams: p.Selection, Agent: os.Getenv("AGENT_ID"), Attempt: j.attempt, Acquisition: j.acq, Generation: j.gen, Prefix: j.prefix}
 	if m.Agent == "" {
 		m.Agent = "local"
 	}

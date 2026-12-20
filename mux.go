@@ -1,0 +1,73 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+)
+
+func probeJSON(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := tool(ctx, "ffprobe", append([]string{"-v", "error", "-show_streams", "-show_format", "-of", "json"}, args...)...)
+	pipe, e := cmd.StdoutPipe()
+	if e != nil || cmd.Start() != nil {
+		return nil, processing
+	}
+	raw, e := io.ReadAll(io.LimitReader(pipe, 1<<20+1))
+	pipe.Close()
+	if cmd.Wait() != nil || e != nil || len(raw) > 1<<20 {
+		return nil, processing
+	}
+	return raw, nil
+}
+
+// A media playlist signals codecs via the init segment referenced by EXT-X-MAP.
+// Inspect the actual muxed tracks, preserving source indexes in the selection.
+func probePackage(ctx context.Context, out string, plan *streamPlan) (rec, error) {
+	raw, e := probeJSON(ctx, "-protocol_whitelist", "file", out+"/playlist.m3u8")
+	if e != nil {
+		return nil, errors.New("package_probe_failed")
+	}
+	var root rec
+	if json.Unmarshal(raw, &root) != nil {
+		return nil, processing
+	}
+	streams := asArr(root["streams"])
+	if len(streams) != 2 {
+		return nil, errors.New("package_stream_mismatch")
+	}
+	for i, item := range streams {
+		s := asRec(item)
+		kept := &plan.Kept[i]
+		if s["codec_type"] != kept.Role || s["codec_name"] != kept.Codec {
+			return nil, errors.New("package_codec_mismatch")
+		}
+		kept.Tag, _ = asStr(s["codec_tag_string"])
+		if kept.Role == "video" && kept.Tag != videoTags[kept.Codec] {
+			return nil, errors.New("package_video_tag_mismatch")
+		}
+	}
+	return normaliseProbe(root, nil), nil
+}
+
+// Retain only a bounded prefix for classification. Never export FFmpeg stderr
+// (which can contain scratch names or a virtual reader's secret URL).
+type muxDiagnostic []byte
+
+func (d *muxDiagnostic) Write(b []byte) (int, error) {
+	*d = append(*d, b[:min(len(b), 8192-len(*d))]...)
+	return len(b), nil
+}
+func (d muxDiagnostic) failure(plan streamPlan) error {
+	msg := strings.ToLower(string(d))
+	if strings.Contains(msg, "not currently supported in container") || strings.Contains(msg, "could not find tag for codec") || strings.Contains(msg, "in mp4 support is experimental") {
+		for _, t := range plan.Kept {
+			if strings.Contains(msg, "codec "+t.Codec+" ") || strings.Contains(msg, t.Codec+" in mp4") {
+				return &codecFailure{role: t.Role, found: []string{t.Codec}}
+			}
+		}
+		return errors.New("unsupported_fmp4_codec")
+	}
+	return processing
+}

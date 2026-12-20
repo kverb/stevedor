@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -17,7 +18,11 @@ type sourceStream struct {
 	Tags struct{ Language string }
 }
 
+var videoTags = map[string]string{"h264": "avc1", "hevc": "hvc1", "av1": "av01"}
+var audioCodecs = []string{"aac", "ac3", "eac3", "dts", "truehd"}
+
 type track struct {
+	Tag      string `json:"tag,omitempty"`
 	Index    int    `json:"index"`
 	Codec    string `json:"codec"`
 	Role     string `json:"role,omitempty"`
@@ -64,11 +69,11 @@ func selectStreams(streams []sourceStream) (streamPlan, error) {
 				continue
 			}
 			found = append(found, s.Codec)
-			if role == "video" && s.Codec == "h264" && !s.cover() {
+			if role == "video" && videoTags[s.Codec] != "" && !s.cover() {
 				chosen = i
 				break
 			}
-			if role == "audio" && s.Codec == "aac" {
+			if role == "audio" && slices.Contains(audioCodecs, s.Codec) {
 				if chosen < 0 {
 					chosen = i
 				}

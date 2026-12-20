@@ -4,7 +4,7 @@ Linux NZB acquisition daemon and local Rutter control simulator. **Lab only.** S
 
 ## Build and verify
 
-Use Go 1.24.6 or compatible, CA certificates, ffmpeg and ffprobe on PATH. The generated fixtures also need lavfi, libx264, libx265, AAC, AC-3, PNG, ASS, SubRip and WebVTT. Tests bind ephemeral loopback ports. The pipeline test skips when either media executable is missing. Check its PASS line.
+Use Go 1.24.6 or compatible, CA certificates, ffmpeg and ffprobe on PATH. Validated with FFmpeg 7.0.2. Use a build with TrueHD-in-MP4 support. The 2018 static build rejected TrueHD even with experimental muxing enabled. Fixture generation additionally needs lavfi, libx264, libx265, libaom-av1, libvpx-vp9, libopus, AAC, AC-3, E-AC-3, DCA, TrueHD, PNG, ASS, SubRip and WebVTT. Tests bind ephemeral loopback ports. The pipeline test skips when either media executable is missing. Check its PASS line.
 
 ~~~sh
 go test -v ./...
@@ -65,7 +65,13 @@ The daemon schedules up to ACTIVE_JOBS (1–8, default 3), sharing CONNECTIONS T
 
 ### Supported input
 
-The hls-copy profile accepts a single Matroska title, direct or in one regular RAR entry. It copies the first H.264 video excluding attached pictures, plus the first default AAC track or the first AAC if none is default. Absolute ffprobe indexes drive mapping. Six-second CMAF targeting and the media playlist are unchanged. Missing primaries yield unsupported_video_codec or unsupported_audio_codec. A companion codec_detail event carries the role and observed codecs as JSON in the existing reason field.
+The hls-copy profile accepts a single Matroska title, direct or in one regular RAR entry. It selects by absolute ffprobe index and copies both primary tracks without encoding.
+
+* Video uses the first H.264 (h264), HEVC (hevc) or AV1 (av1) stream, excluding attached pictures and cover art.
+* Audio uses the first default AAC (aac), AC-3 (ac3), E-AC-3 (eac3), DTS (dts) or TrueHD (truehd) stream. If none of the supported streams is marked default, the first supported stream wins.
+* Missing primaries yield unsupported_video_codec or unsupported_audio_codec. The codec_detail event records the role and observed codecs in its reason field. VP9, MPEG-2, VC-1, Opus, FLAC and MP3 remain outside this profile. No attempt switches to NZBGet or triggers an audio or video encode.
+
+The six-second fMP4 VOD media playlist references init.mp4 through EXT-X-MAP. Its video sample entry must be avc1 for H.264, hvc1 for HEVC or av01 for AV1. The agent explicitly requests hvc1 and enables FFmpeg experimental MP4 muxing only for TrueHD. It probes the finished playlist before sealing and checks both codecs and the video tag. The kept tracks record the observed tags. The probe field in package.json and the publication manifest describes the packaged tracks in Rutter's normalized shape, using output indexes. Stream selection retains the original source indexes. Successful muxing does not establish client playback support, especially for DTS and TrueHD.
 
 SubRip, ASS, mov_text and WebVTT tracks become WebVTT files in the package prefix. Names use sub-&lt;language&gt;-&lt;source index&gt;.vtt or sub-&lt;source index&gt;.vtt for an unknown or unsafe language tag. Sidecars are independent of the HLS playlist. The publication manifest lists streams.kept, streams.sidecars and streams.dropped with source indexes and codecs. Sidecars include language and filename and appear in files with hashes and sizes. Drops include a reason for image subtitles, cover art, additional video or audio and other unused streams. The uploaded package.json retains ffprobe's streams array and includes the same accounting under stream_selection.
 

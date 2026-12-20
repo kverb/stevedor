@@ -30,4 +30,11 @@ Integration boundary: intake.ts has two append paths after rankCandidatesWithRej
 - [x] Verify one nonempty source up to 256 GiB via streaming whole-file MD5. Accept any positive multiple-of-four slice size with exactly ceil(file size / slice size) records, at most 32,768. Limit repair to 64 MiB slices. Recheck repaired slices and whole-file digest.
 - [x] Allow at most 64 posted parity files, 80 MiB cumulative parity per recovery pass and 256 recovery packets per parsed set, each one full slice with exponent below 65,535. Serialize parsing and repair. Report par2_unsupported with par2_detail through the existing event schema.
 - [x] Local fixtures cover 10,000,000-byte slices through publication, intact and damaged payloads, a 20 MB recovery volume, exact 64 MiB repair, larger verify-only slices, multiple targets and invalid metadata.
-- [ ] Re-trial Midnight Diner S01E03 DBTV in the isolated lab under fresh acquisition and attempt IDs. Check publication, two WebVTT sidecars and cover-art accounting. Keep Southern Charm as the small-slice regression control. No live changes made locally.
+- [x] Owner confirmed both H.264 examples succeeded in the lab after the PAR2 fix. Keep Southern Charm and Midnight Diner as regression controls.
+
+## Stream-copy codec expansion
+
+- [x] Copy the first non-cover h264, hevc or av1 stream and default-preferred aac, ac3, eac3, dts or truehd audio. Preserve selection indexes, WebVTT sidecars and drop accounting. Unsupported attempts keep the existing codec_detail path.
+- [x] Probe the generated fMP4 VOD playlist, verify avc1, hvc1 or av01 and the actual audio codec, and include normalized output probe data and observed tags in the manifests. No audio or video encode fallback.
+- [x] Generate HEVC with E-AC-3, TrueHD, DTS and AAC plus ASS and PNG, AV1 with AAC, and negative VP9/Opus and H.264/Opus cases. FFmpeg 7.0.2 accepted TrueHD with experimental MP4 muxing enabled.
+- [ ] Confirm the trial host's FFmpeg capabilities and client playback across codecs before the global backend switch. The switch and live Rutter integration remain separate work.
