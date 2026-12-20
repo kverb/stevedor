@@ -1,0 +1,309 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"net"
+	"net/textproto"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type segment struct {
+	Number int    `xml:"number,attr"`
+	Bytes  int    `xml:"bytes,attr"`
+	ID     string `xml:",chardata"`
+}
+type manifest struct {
+	segments       []segment
+	volumes, pars  [][]segment
+	digest, parity string
+}
+
+var invalid = errors.New("invalid_nzb")
+var corrupt = errors.New("integrity_failure")
+var unsupported = errors.New("unsupported_format")
+
+func fingerprint(ids []string) string {
+	sort.Strings(ids)
+	h := sha256.New()
+	last := ""
+	for _, id := range ids {
+		if id != last {
+			binary.Write(h, binary.BigEndian, uint32(len(id)))
+			h.Write([]byte(id))
+			last = id
+		}
+	}
+	return fmt.Sprintf("v1-%x", h.Sum(nil))
+}
+
+var volumePattern = regexp.MustCompile(`(?i)\.part([0-9]{1,5})\.rar\b`)
+
+func parse(s string) (m manifest, e error) {
+	if len(s) > 8<<20 {
+		return m, invalid
+	}
+	var doc struct {
+		XMLName xml.Name `xml:"nzb"`
+		Files   []struct {
+			Subject string    `xml:"subject,attr"`
+			Parts   []segment `xml:"segments>segment"`
+		} `xml:"file"`
+	}
+	if xml.Unmarshal([]byte(s), &doc) != nil {
+		return m, invalid
+	}
+	var payload, parity []string
+	vols := map[int][]segment{}
+	for _, file := range doc.Files {
+		par := strings.Contains(strings.ToLower(file.Subject), ".par2")
+		seen := map[int]bool{}
+		if len(file.Parts) == 0 {
+			return m, invalid
+		}
+		for i, p := range file.Parts {
+			id := strings.TrimSpace(p.ID)
+			if len(id) > 480 || strings.Count(id, "@") != 1 || strings.HasPrefix(id, "@") || strings.HasSuffix(id, "@") || p.Number <= 0 || seen[p.Number] || p.Bytes <= 0 || p.Bytes > 4<<20 {
+				return m, invalid
+			}
+			for _, c := range id {
+				if c <= 32 || c >= 127 || c == '<' || c == '>' {
+					return m, invalid
+				}
+			}
+			file.Parts[i].ID = id
+			seen[p.Number] = true
+			if par {
+				parity = append(parity, id)
+			} else {
+				payload = append(payload, id)
+			}
+		}
+		if par {
+			if len(m.pars) >= 64 {
+				return m, unsupported
+			}
+			if strings.Contains(strings.ToLower(file.Subject), ".vol") {
+				m.pars = append(m.pars, file.Parts)
+			} else {
+				m.pars = append([][]segment{file.Parts}, m.pars...)
+			}
+		} else if match := volumePattern.FindStringSubmatch(file.Subject); match != nil {
+			n := int(number(match[1]))
+			if n < 1 || n > 1000 || vols[n] != nil {
+				return m, invalid
+			}
+			vols[n] = file.Parts
+		} else {
+			if len(m.segments) > 0 {
+				return m, errors.New("ambiguous_media")
+			}
+			m.segments = file.Parts
+		}
+	}
+	if len(payload) == 0 || len(payload) > 100000 {
+		return m, invalid
+	}
+	if len(vols) > 0 {
+		if m.segments != nil {
+			return m, unsupported
+		}
+		for i := 1; i <= len(vols); i++ {
+			if vols[i] == nil {
+				return m, invalid
+			}
+			m.volumes = append(m.volumes, vols[i])
+		}
+	}
+	m.digest = fingerprint(payload)
+	m.parity = fingerprint(parity)
+	return m, nil
+}
+
+type part struct {
+	start, total, whole int64
+	data                []byte
+}
+
+func fields(line string) map[string]string {
+	out := map[string]string{}
+	for _, s := range strings.Fields(line) {
+		k, v, _ := strings.Cut(s, "=")
+		out[k] = v
+	}
+	return out
+}
+func number(s string) int64 {
+	v, e := strconv.ParseInt(s, 10, 64)
+	if e != nil {
+		return -1
+	}
+	return v
+}
+func decode(raw []byte, num int) (p part, err error) {
+	p.whole = -1
+	scan := bufio.NewScanner(bytes.NewReader(raw))
+	if !scan.Scan() || !strings.HasPrefix(scan.Text(), "=ybegin ") {
+		return p, corrupt
+	}
+	head, name, ok := strings.Cut(scan.Text(), " name=")
+	if !ok || name == "" || strings.ContainsAny(name, "/\\") || name == ".." {
+		return p, unsupported
+	}
+	h := fields(head)
+	p.total = number(h["size"])
+	end := p.total
+	if p.total <= 0 || end > 256<<30 {
+		return p, corrupt
+	}
+	if h["part"] != "" {
+		if number(h["part"]) != int64(num) || !scan.Scan() || !strings.HasPrefix(scan.Text(), "=ypart ") {
+			return p, corrupt
+		}
+		f := fields(scan.Text())
+		p.start = number(f["begin"]) - 1
+		end = number(f["end"])
+	}
+	if p.start < 0 || end > p.total || end <= p.start || end-p.start > 4<<20 {
+		return p, corrupt
+	}
+	p.data = make([]byte, 0, end-p.start)
+	for scan.Scan() {
+		line := scan.Bytes()
+		if bytes.HasPrefix(line, []byte("=yend ")) {
+			f := fields(string(line))
+			if number(f["size"]) != int64(len(p.data)) || p.start+int64(len(p.data)) != end || scan.Scan() || scan.Err() != nil {
+				return p, corrupt
+			}
+			for _, key := range []string{"pcrc32", "crc32"} {
+				if s, ok := f[key]; ok {
+					v, e := strconv.ParseUint(s, 16, 32)
+					if e != nil || len(s) != 8 {
+						return p, corrupt
+					}
+					if key == "crc32" {
+						p.whole = int64(v)
+					} else if uint32(v) != crc32.ChecksumIEEE(p.data) {
+						return p, corrupt
+					}
+				}
+			}
+			return p, nil
+		}
+		for i := 0; i < len(line); i++ {
+			b := line[i]
+			if b == '=' {
+				i++
+				if i == len(line) {
+					return p, corrupt
+				}
+				b = line[i] - 64
+			}
+			if len(p.data) == cap(p.data) {
+				return p, corrupt
+			}
+			p.data = append(p.data, b-42)
+		}
+	}
+	return p, corrupt
+}
+
+var transient = errors.New("gateway_unavailable")
+var missing = errors.New("missing_uncertain")
+var auth = errors.New("authentication_failed")
+
+type session struct {
+	bytes int64
+	conn  net.Conn
+	tp    *textproto.Conn
+}
+
+type counted struct {
+	net.Conn
+	s *session
+}
+
+func (c counted) Read(b []byte) (int, error) {
+	n, e := c.Conn.Read(b)
+	c.s.bytes += int64(n)
+	return n, e
+}
+func (s *session) close() {
+	if s.conn != nil {
+		s.conn.Close()
+		s.conn = nil
+	}
+}
+func (s *session) status(want int) error {
+	code, _, e := s.tp.ReadCodeLine(0)
+	if e != nil {
+		return transient
+	}
+	switch code {
+	case want:
+		return nil
+	case 430, 423:
+		return missing
+	case 481, 480, 502:
+		return auth
+	case 400:
+		return errors.New("throttled")
+	}
+	return transient
+}
+func (s *session) body(a segment) (part, error) {
+	var zero part
+	if s.conn == nil {
+		u, p := os.Getenv("NNTP_USER"), os.Getenv("NNTP_PASS")
+		if u == "" || p == "" || strings.ContainsAny(u+p, "\r\n") {
+			return zero, auth
+		}
+		c, e := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", os.Getenv("NNTP_ADDR"), &tls.Config{MinVersion: tls.VersionTLS12})
+		if e != nil {
+			return zero, transient
+		}
+		s.conn = c
+		s.tp = textproto.NewConn(counted{c, s})
+		c.SetDeadline(time.Now().Add(20 * time.Second))
+		code, _, e := s.tp.ReadCodeLine(0)
+		if e != nil || (code != 200 && code != 201) {
+			return zero, transient
+		}
+		s.tp.PrintfLine("AUTHINFO USER %s", u)
+		if e = s.status(381); e != nil {
+			return zero, e
+		}
+		s.tp.PrintfLine("AUTHINFO PASS %s", p)
+		if e = s.status(281); e != nil {
+			return zero, e
+		}
+	}
+	s.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if s.tp.PrintfLine("BODY <%s>", a.ID) != nil {
+		return zero, transient
+	}
+	if e := s.status(222); e != nil {
+		return zero, e
+	}
+	raw, e := io.ReadAll(io.LimitReader(s.tp.DotReader(), 4<<20+1))
+	if e != nil {
+		return zero, transient
+	}
+	if len(raw) > 4<<20 {
+		return zero, corrupt
+	}
+	return decode(raw, a.Number)
+}

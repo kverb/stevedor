@@ -1,0 +1,27 @@
+[Unit]
+Description=Stevedor acquisition agent (local control simulator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stevedor
+Group=stevedor
+StateDirectory=stevedor
+WorkingDirectory=/var/lib/stevedor
+EnvironmentFile=/etc/stevedor/agent.env
+ExecStart=/usr/local/bin/stevedor daemon
+Restart=on-failure
+RestartSec=5
+UMask=0077
+MemoryMax=1G
+TasksMax=128
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

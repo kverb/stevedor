@@ -1,0 +1,177 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+type s3Client struct {
+	endpoint  string // https://<account>.r2.cloudflarestorage.com
+	bucket    string
+	accessKey string
+	secretKey string
+	http      *http.Client
+}
+
+func (c *s3Client) objectURL(key string) string {
+	parts := strings.Split(key, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return fmt.Sprintf("%s/%s/%s", c.endpoint, c.bucket, strings.Join(parts, "/"))
+}
+
+func sha256Hex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+func fileSHA256(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// signNow is time.Now in production; tests pin it for SigV4 vectors.
+var signNow = time.Now
+
+// sign applies SigV4 headers. payloadHash is the hex SHA-256 of the
+// request body (or the literal empty-body hash).
+func (c *s3Client) sign(req *http.Request, payloadHash string, extra map[string]string) {
+	now := signNow().UTC()
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
+	req.Header.Set("x-amz-date", amzDate)
+	req.Header.Set("x-amz-content-sha256", payloadHash)
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	// Canonical headers: host + everything x-amz-*, sorted.
+	var names []string
+	for k := range req.Header {
+		lk := strings.ToLower(k)
+		if lk == "host" || strings.HasPrefix(lk, "x-amz-") {
+			names = append(names, lk)
+		}
+	}
+	names = append(names, "host")
+	sort.Strings(names)
+	// dedupe
+	uniq := names[:0]
+	prev := ""
+	for _, n := range names {
+		if n != prev {
+			uniq = append(uniq, n)
+			prev = n
+		}
+	}
+	names = uniq
+	var canonHeaders strings.Builder
+	for _, n := range names {
+		var v string
+		if n == "host" {
+			v = req.URL.Host
+		} else {
+			v = strings.Join(req.Header.Values(n), ",")
+		}
+		fmt.Fprintf(&canonHeaders, "%s:%s\n", n, strings.TrimSpace(v))
+	}
+	signedHeaders := strings.Join(names, ";")
+	canonicalURI := canonicalURIForSign(req.URL.Path)
+	canonicalQS := req.URL.RawQuery // already in key order as constructed
+	canonicalRequest := strings.Join([]string{
+		req.Method, canonicalURI, canonicalQS,
+		canonHeaders.String(), signedHeaders, payloadHash,
+	}, "\n")
+	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, "auto")
+	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" +
+		sha256Hex([]byte(canonicalRequest))
+	kDate := hmacSHA256([]byte("AWS4"+c.secretKey), dateStamp)
+	kRegion := hmacSHA256(kDate, "auto")
+	kService := hmacSHA256(kRegion, "s3")
+	kSigning := hmacSHA256(kService, "aws4_request")
+	signature := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	req.Header.Set("Authorization", fmt.Sprintf(
+		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		c.accessKey, scope, signedHeaders, signature))
+}
+
+// canonicalURIForSign builds the SigV4 canonical URI from the decoded
+// path: each segment is percent-encoded and the segments are rejoined
+// with '/'. Only RFC 3986 unreserved bytes (A-Z a-z 0-9 - _ . ~) stay
+// literal, as the SigV4 spec (and R2) require. url.PathEscape gets
+// most of this but leaves $ & + : = @ literal, while R2's canonical
+// request shows %3A / %26 for ':' / '&' — keys containing them
+// ("Mission: Impossible (1996)", "Kicking & Screaming (2005)") failed
+// with 403 SignatureDoesNotMatch when the canonical URI came from
+// EscapedPath. The replacer covers the six characters PathEscape
+// leaves that the spec says to encode.
+var sigV4SegmentEscapes = strings.NewReplacer(
+	"$", "%24", "&", "%26", "+", "%2B",
+	":", "%3A", "=", "%3D", "@", "%40",
+)
+
+func canonicalURIForSign(decodedPath string) string {
+	if decodedPath == "" {
+		return "/"
+	}
+	segments := strings.Split(decodedPath, "/")
+	for i, seg := range segments {
+		segments[i] = sigV4SegmentEscapes.Replace(url.PathEscape(seg))
+	}
+	return strings.Join(segments, "/")
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write([]byte(data))
+	return h.Sum(nil)
+}
+
+const emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+func (c *s3Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, fmt.Errorf("S3 %s %s -> %d: %s", req.Method, req.URL.Path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return resp, nil
+}
+
+// head returns (size, metaSHA256 or "").
+func (c *s3Client) head(ctx context.Context, key string) (int64, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.objectURL(key), nil)
+	if err != nil {
+		return 0, "", err
+	}
+	c.sign(req, emptyHash, nil)
+	resp, err := c.do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	return resp.ContentLength, resp.Header.Get("x-amz-meta-sha256"), nil
+}

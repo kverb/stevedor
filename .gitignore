@@ -1,0 +1,8 @@
+/queue.db*
+/agent.lock
+/objects/
+/scratch/
+/stevedor
+/dist/
+.env
+/agent.env

@@ -1,0 +1,247 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var processing = errors.New("media_processing")
+var upload = errors.New("upload_failed")
+
+func tool(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = []string{"LC_ALL=C"}
+	return cmd
+}
+func packageFile(ctx context.Context, src, out string) error {
+	f, e := os.Open(src)
+	if e != nil {
+		return e
+	}
+	var sig [4]byte
+	_, e = io.ReadFull(f, sig[:])
+	f.Close()
+	protocol := "file"
+	if string(sig[:]) == "Rar!" {
+		url, close, err := virtual(src)
+		if err != nil {
+			return err
+		}
+		defer close()
+		src = url
+		protocol = "http,tcp"
+	} else if e != nil || string(sig[:]) != "\x1a\x45\xdf\xa3" {
+		return unsupported
+	}
+	cmd := tool(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", protocol, "-f", "matroska", "-show_streams", "-show_format", "-of", "json", src)
+	pipe, e := cmd.StdoutPipe()
+	if e != nil || cmd.Start() != nil {
+		return processing
+	}
+	raw, e := io.ReadAll(io.LimitReader(pipe, 1<<20))
+	pipe.Close()
+	if cmd.Wait() != nil || e != nil {
+		return processing
+	}
+	var probe struct {
+		Streams []struct {
+			Type  string `json:"codec_type"`
+			Codec string `json:"codec_name"`
+		}
+		Format struct{ Duration string }
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return processing
+	}
+	duration, e := strconv.ParseFloat(probe.Format.Duration, 64)
+	if e != nil || !(duration > 0 && duration <= 86400) {
+		return processing
+	}
+	var a, v bool
+	for _, s := range probe.Streams {
+		if s.Type == "video" && s.Codec == "h264" {
+			v = true
+		}
+		if s.Type == "audio" && s.Codec == "aac" {
+			a = true
+		}
+	}
+	if !a || !v || len(probe.Streams) != 2 {
+		return unsupported
+	}
+	if e = os.MkdirAll(out, 0700); e != nil {
+		return e
+	}
+	cmd = tool(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", protocol, "-f", "matroska", "-i", src, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out+"/seg%05d.m4s", "-y", out+"/playlist.m3u8")
+	if cmd.Run() != nil {
+		return processing
+	}
+	raw = []byte(strings.ReplaceAll(string(raw), src, "source.mkv"))
+	if e = os.WriteFile(out+"/package.json", raw, 0600); e != nil {
+		return e
+	}
+	_, e = files(out, duration)
+	return e
+}
+func files(dir string, duration float64) ([]string, error) {
+	b, e := os.ReadFile(dir + "/playlist.m3u8")
+	if e != nil {
+		return nil, e
+	}
+	names := []string{"init.mp4"}
+	var total float64
+	var count int
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "#EXTINF:") {
+			d, e := strconv.ParseFloat(strings.TrimSuffix(line[8:], ","), 64)
+			if e != nil || !(d > 0) {
+				return nil, processing
+			}
+			total += d
+			count++
+		}
+		if line != "" && line[0] != '#' {
+			if line != fmt.Sprintf("seg%05d.m4s", len(names)-1) {
+				return nil, processing
+			}
+			names = append(names, line)
+		}
+	}
+	if !strings.Contains(string(b), "#EXT-X-MAP:URI=\"init.mp4\"") || !strings.HasSuffix(strings.TrimSpace(string(b)), "#EXT-X-ENDLIST") || count == 0 || count != len(names)-1 || math.Abs(total-duration) > 1 {
+		return nil, processing
+	}
+	return append(names, "playlist.m3u8", "package.json"), nil
+}
+func (j job) media(ctx context.Context, src string) (string, error) {
+	out := j.dir + "/package"
+	var e error
+	if src != "" {
+		if e = os.RemoveAll(out); e != nil {
+			return "", e
+		}
+		if e = j.stage("package"); e != nil {
+			return "", e
+		}
+		st, e := os.Stat(src)
+		if e != nil {
+			return "", e
+		}
+		if e = disk(st.Size()); e != nil {
+			return "", e
+		}
+		tmp := j.dir + "/building"
+		e = packageFile(ctx, src, tmp)
+		if e == unsupported && strings.HasSuffix(src, ".rar") {
+			count, _ := filepath.Glob(j.dir + "/source.part*.rar")
+			path, err := extract(src, j.dir+"/media", len(count))
+			if err != nil {
+				return "", err
+			}
+			e = packageFile(ctx, path, tmp)
+		}
+		if e != nil {
+			return "", e
+		}
+		if e = os.Rename(tmp, out); e != nil {
+			return "", e
+		}
+		if e = j.seal(out); e != nil {
+			return "", e
+		}
+	}
+	m, ok, e := j.cached()
+	if e != nil {
+		return "", e
+	}
+	if !ok {
+		return "", processing
+	}
+	b, e := json.Marshal(m)
+	if e != nil {
+		return "", e
+	}
+	if e = j.stage("upload"); e != nil {
+		return "", e
+	}
+	for _, o := range m.Files {
+		if e = j.active(); e != nil {
+			return "", e
+		}
+		name, digest, size := o.Name, o.SHA256, o.Bytes
+		path := out + "/" + name
+		if e = put(ctx, j.prefix+name, path, digest, size); e != nil {
+			return "", upload
+		}
+		if _, e = db.Exec("INSERT OR REPLACE INTO receipts VALUES(?,?,?,?)", j.id, name, digest, size); e != nil {
+			return "", e
+		}
+	}
+	return string(b), nil
+}
+func put(ctx context.Context, key, path, digest string, size int64) error {
+	f, e := os.Open(path)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	endpoint := os.Getenv("S3_ENDPOINT")
+	if endpoint == "" {
+		dst := "objects/" + key
+		if hash, n, e := fileSHA256(dst); e == nil && hash == digest && n == size {
+			return nil
+		}
+		if e = os.MkdirAll(filepath.Dir(dst), 0700); e != nil {
+			return e
+		}
+		tmp, e := os.Create(dst + ".tmp")
+		if e != nil {
+			return e
+		}
+		_, e = io.Copy(tmp, f)
+		if e == nil {
+			e = tmp.Sync()
+		}
+		ce := tmp.Close()
+		if e != nil || ce != nil {
+			return upload
+		}
+		if hash, n, e := fileSHA256(dst + ".tmp"); e != nil || hash != digest || n != size {
+			return upload
+		}
+		return os.Rename(dst+".tmp", dst)
+	}
+	c := s3Client{strings.TrimSuffix(endpoint, "/"), os.Getenv("S3_BUCKET"), os.Getenv("S3_KEY"), os.Getenv("S3_SECRET"), &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if !strings.HasPrefix(endpoint, "https://") || c.bucket == "" || c.accessKey == "" || c.secretKey == "" {
+		return upload
+	}
+	if n, h, e := c.head(ctx, key); e == nil && n == size && h == digest {
+		return nil
+	}
+	req, e := http.NewRequestWithContext(ctx, "PUT", c.objectURL(key), f)
+	if e != nil {
+		return upload
+	}
+	req.ContentLength = size
+	req.Header.Set("Content-Type", map[string]string{".mp4": "video/mp4", ".m4s": "video/iso.segment", ".json": "application/json", ".m3u8": "application/vnd.apple.mpegurl"}[filepath.Ext(path)])
+	c.sign(req, digest, map[string]string{"x-amz-meta-sha256": digest})
+	resp, e := c.do(req)
+	if e != nil {
+		return upload
+	}
+	resp.Body.Close()
+	if n, h, e := c.head(ctx, key); e != nil || n != size || h != digest {
+		return upload
+	}
+	return nil
+}

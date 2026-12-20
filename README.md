@@ -1,0 +1,72 @@
+# Stevedor
+
+Linux NZB acquisition daemon and local Rutter control simulator. **Lab only.** SQLite owns the simulated library transaction. No Worker routes, D1 writes, changes to Rutter or live deployment are included. See [the implementation checklist](PLAN.md).
+
+## Build and verify
+
+Use Go 1.24.6 or compatible, CA certificates, ffmpeg and ffprobe on PATH. The generated fixture also needs lavfi, libx264 and AAC. Tests bind ephemeral loopback ports. The pipeline test skips when either media executable is missing. Check its PASS line.
+
+~~~sh
+go test -v ./...
+go test -race -v ./...
+go vet ./...
+mkdir -p dist
+for arch in amd64 arm64; do
+  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o dist/stevedor-$arch .
+done
+file dist/*
+~~~
+
+TestPipeline generates a 13-second MKV, shuffles two yEnc parts, authenticates to a scripted TLS gateway and uses a TLS path-style PUT/HEAD sink. It kills child daemons during BODY and playlist PUT, injects a 503, reopens SQLite, retries, checks exact source bytes and one commit, counts 312 frames and decodes the result. The sink checks payload hashes and authorization header shape. SigV4 code is adapted from rutter-transcode-agent/s3.go. Real R2 signature acceptance remains untested.
+
+A local non-race run processed 513,899 source bytes in 0.211 s (~2.44 MB/s including restarts, excluding generation and playback), 522,134 packaged bytes, 1,036,033 logical scratch bytes at upload and 30,364 KiB peak test-process RSS. This tiny loopback sample excludes child RSS and database space. Benchmark realistic releases before tuning.
+
+## Local operation
+
+Run from a private, persistent, single-agent directory. Every invocation opens queue.db there and applies embedded 001.sql. Keep the database, WAL, scratch and objects together. These contain private posting information. Use a separate directory per lab and keep the bucket, agent ID and gateway stable. Set environment variables from agent.env.example through a trusted service manager. The gateway must use verified TLS. Missing credentials fail closed.
+
+For an authorized local NZB and a configured test gateway, with the binary on PATH, submit an explicit native attempt.
+
+~~~sh
+python3 - <<'PY' | BACKEND=native stevedor dispatch
+import json
+print(json.dumps(dict(command_id='c1', op='assign', acquisition_id='request1',
+    attempt_id='pick1', generation=1, revision=1, priority='normal',
+    profile='hls-copy', indexer='lab', features={'policy':'lab-v1','score':10},
+    nzb=open('example.nzb', encoding='utf8').read())))
+PY
+stevedor once
+stevedor snapshot
+stevedor events
+stevedor history
+stevedor stages
+stevedor report
+stevedor summary
+~~~
+
+Use daemon instead of once for continuous processing. Without S3_ENDPOINT, inspect objects/native/pick1/1/playlist.m3u8. With a trusted HTTPS S3 endpoint, set all S3 fields and restrict credentials to a disposable bucket. The agent uploads segments and init before playlist and package.json, checks metadata SHA-256 and length via HEAD, and records receipts. It uses single PUTs. Never reuse an attempt/generation prefix across databases.
+
+### Backend and queue contract
+
+* dispatch reads one JSON assignment from stdin. BACKEND defaults to nzbget. The legacy adapter needs HTTPS NZBGET_URL, username and password plus name, category and optional parameters (string map), nzbpriority and addtotop. It preserves the 11-parameter Rutter append call and uses attempt_id as DupeKey. A durable legacy claim fences a switch to native. Repeated dispatch returns the previous NZBGet ID or uncertain. Reconcile uncertain results manually against queue and history. Legacy monitoring and publication remain Rutter responsibilities.
+* command directly targets native control. Use it for pause, resume, set_priority, cancel and retry_stage. Include command_id, attempt_id, generation and a strictly increasing revision. Keep IDs unique, 1–80 ASCII letters, digits, hyphens or underscores. Priorities are idle, background, normal, high and immediate. Assignments embed NZB XML (8 MiB maximum, 16 MiB JSON envelope). No remote URL fetch. Only trusted operators should submit commands.
+* A nonempty CONTROL_TOKEN enables daemon HTTP on 127.0.0.1:8765. Use an SSH tunnel for remote access. Send X-Rutter-Agent-Token for POST /command or GET /snapshot. Responses are command status text or newline-delimited JSON. CLI example for pausing a running attempt follows.
+
+~~~sh
+echo '{"op":"pause","command_id":"c2","attempt_id":"pick1","revision":2,"generation":1}' | stevedor command
+~~~
+
+* The simulator accepts optional alternatives in Rutter rank order. Each has attempt_id, indexer, features, nzb and eligible (explicit true required) or rejection. Put decision-time score components, search ID, policy version and quality facts in features. Keep secrets and URLs out of metadata. The first candidate is presumed authorized. On password_required or unsupported_format, try the next eligible distinct payload/parity pair. Fallback admission checks three jobs, four hours and 128 GiB of observed NNTP response bytes. These are admission thresholds, not hard in-flight limits. Ambiguous 430s, damaged data and processing failures require operator review. Use retry_stage for a failed latest attempt.
+* history includes untried candidates and a smoothed compatibility estimate per indexer, unused by dispatch. summary counts all acquisition IDs including unresolved cases. First and eventual successes use the first and latest job. Percentiles use completed acquisitions only. Wasted bytes sum failed job response bytes, including NNTP headers after TLS. Provider is unknown. stages uses second-resolution transition times. Repeated attempts within one stage have aggregate counters.
+
+## Limits and recovery
+
+The daemon schedules up to ACTIVE_JOBS (1–8, default 3), sharing CONNECTIONS TLS sessions (1–32, default 4) at article boundaries. Repair and packaging each serialize. Upload currently shares the packaging slot. Use a dedicated scratch volume. FREE_BYTES sets the floor in bytes. Admission uses declared sizes and repeated free-space checks. Concurrent jobs can overcommit disk. SQLite commits each synced range. Restarts recheck CRCs or reuse a hash-verified package. Completed scratch is removed after local acknowledgement. The daemon sweeps cancelled and completed scratch each minute and failed scratch after seven days. Expired retries can redownload. Metadata and orphaned remote objects remain until operator review.
+
+Supported input is one H.264/AAC Matroska title, direct or a single regular RAR entry. Extra tracks and ambiguous payloads fail explicitly. Stored entries use checksum verification then private loopback Range reads. Compressed entries materialize at a fixed path with a 64 MiB dictionary limit and 128 GiB output cap. Multipart names must identify contiguous partNN.rar volumes from 1. No passwords. PAR2 is limited to one source, 16 MiB cumulative parsed parity, 4 MiB slices, 32,768 source slices and 256 recovery packets. The agent tries index first among parity files after payload acquisition. It verifies slice hashes and whole-file MD5 after repair. Multipart RAR sets do not receive PAR2 repair. Failures never prove provider exhaustion.
+
+## Staging and rollback
+
+On a disposable Linux host create an unprivileged stevedor user and group. Install the matching binary at /usr/local/bin/stevedor and the unit at /etc/systemd/system/stevedor.service. Install tools and CA roots, provision private NVMe at /var/lib/stevedor owned by that user, and populate root-only /etc/stevedor/agent.env from the example. Run systemctl daemon-reload and systemctl start stevedor. Inspect journalctl -u stevedor and the snapshot from the same directory. Stop the service before copying state or replacing the binary. Back up the entire directory with the service stopped.
+
+For rollback stop native admission, reconcile active attempts and library commits, then keep new dispatches on NZBGet. Never append an existing attempt again on a different backend. Rutter's existing selection and NZBGet deployment are unchanged. The simulator does not make assets visible to Jellyfin.
