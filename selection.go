@@ -41,7 +41,7 @@ func record(tx *sql.Tx, c command) error {
 		// Compatibility-only estimate. Infrastructure and untried rows are censored.
 		_, e := tx.Exec(`INSERT INTO decisions
  SELECT ?,?,?,?,?,?,?,?,?,(1.0+count(*) FILTER(WHERE state='complete'))/(2+count(*))
- FROM history WHERE indexer=? AND (state='complete' OR (state='failed' AND reason IN ('unsupported_format','password_required','unsupported_video_codec','unsupported_audio_codec')))
+ FROM history WHERE indexer=? AND (state='complete' OR (state='failed' AND reason IN ('unsupported_format','par2_unsupported','password_required','unsupported_video_codec','unsupported_audio_codec')))
  ON CONFLICT(attempt) DO NOTHING`, c.Acquisition, base+i+1, a.Attempt, a.Indexer, string(a.Features), a.Rejection, m.digest, m.parity, a.NZB, a.Indexer)
 		if e != nil {
 			return e
@@ -73,7 +73,14 @@ func (j job) fail(state string, cause error) error {
 			return e
 		}
 	}
-	if n == 1 && (cause == unsupported || cause == password || blocked) {
+	parity, outside := cause.(*parityFailure)
+	if n == 1 && outside {
+		detail, _ := json.Marshal(parity)
+		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'par2_detail',?)", j.id, string(detail)); e != nil {
+			return e
+		}
+	}
+	if n == 1 && (cause == unsupported || cause == password || blocked || outside) {
 		if _, e = tx.Exec(`UPDATE decisions AS d SET rejection='duplicate_payload'
  WHERE d.acquisition=? AND rejection='' AND NOT EXISTS(SELECT 1 FROM jobs WHERE attempt=d.attempt)
  AND EXISTS(SELECT 1 FROM jobs WHERE acquisition=d.acquisition AND fingerprint=d.fingerprint AND parity=d.parity AND state='failed')`, j.acq); e != nil {

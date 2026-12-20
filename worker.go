@@ -15,6 +15,7 @@ import (
 )
 
 type job struct {
+	parityBytes                    int64 // earlier files in this recovery pass
 	slot                           int
 	id, gen                        int
 	attempt, acq, nzb, dir, prefix string
@@ -274,8 +275,8 @@ func (j job) download(m manifest, f *os.File) error {
 	return failure
 }
 func (j job) save(f *os.File, num int, p part) error {
-	if j.slot >= 1024 && p.total > 16<<20 {
-		return unsupported
+	if j.slot >= 1024 && p.total > maxParityBytes-j.parityBytes {
+		return &parityFailure{Limit: "cumulative_bytes", Bytes: j.parityBytes + p.total}
 	}
 	var bad int
 	end := p.start + int64(len(p.data))

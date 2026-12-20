@@ -1,14 +1,13 @@
 package main
 
 import (
-	"crypto/md5"
 	"errors"
 	"fmt"
-	"github.com/joamag/parchive-go/par2"
-	rar "github.com/nwaples/rardecode/v2"
 	"io"
 	"os"
 	"strings"
+
+	rar "github.com/nwaples/rardecode/v2"
 )
 
 var password = errors.New("password_required")
@@ -130,100 +129,4 @@ func extract(src, dst string, expected int) (string, error) {
 		return "", unsupported
 	}
 	return dst, os.Rename(dst+".tmp", dst)
-}
-func (j job) recover(files [][]segment, loss error) error {
-	var paths []string
-	var total int64
-	for i, parts := range files {
-		sub := j
-		sub.slot = 1024 + i
-		path := fmt.Sprintf("%s/%d.par2", j.dir, i)
-		f, e := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
-		if e != nil {
-			return e
-		}
-		e = sub.download(manifest{segments: parts}, f)
-		if e == nil {
-			e = sub.verify(f, len(parts))
-		}
-		f.Close()
-		if e == missing || e == corrupt {
-			continue
-		}
-		if e != nil {
-			return e
-		}
-		st, e := os.Stat(path)
-		if e != nil {
-			return e
-		}
-		total += st.Size()
-		if total > 16<<20 {
-			return unsupported
-		}
-		paths = append(paths, path)
-		set, e := par2.Parse(paths...)
-		if e != nil {
-			continue
-		}
-		if e = j.stage("par2_verify"); e != nil {
-			return e
-		}
-		repairSlot.Lock()
-		e = repair(j.dir, set)
-		repairSlot.Unlock()
-		if e != insufficient {
-			return e
-		}
-	}
-	if loss != nil {
-		return loss
-	}
-	return insufficient
-}
-func repair(dir string, s *par2.Set) error {
-	if len(s.Files) != 1 || s.SliceSize < 4 || s.SliceSize%4 != 0 || s.SliceSize > 4<<20 || len(s.Recovery) > 256 {
-		return unsupported
-	}
-	d := s.Files[0]
-	if d.Size == 0 || d.Size > 256<<30 || len(d.Slices) > 32768 || uint64(len(d.Slices)) != (d.Size+s.SliceSize-1)/s.SliceSize {
-		return unsupported
-	}
-	for exp, b := range s.Recovery {
-		if exp >= 65535 || uint64(len(b)) != s.SliceSize {
-			return unsupported
-		}
-	}
-	d.Name = "source"
-	opts := par2.Options{NoScan: true}
-	status, e := s.VerifyWith(dir, opts)
-	if e != nil {
-		return corrupt
-	}
-	if !status[0].OK {
-		if len(status[0].Damaged) > len(s.Recovery) {
-			return insufficient
-		}
-		if e = disk(int64(d.Size)); e != nil {
-			return e
-		}
-		if e = s.RepairWith(dir, opts); e != nil {
-			return insufficient
-		}
-		status, e = s.VerifyWith(dir, opts)
-		if e != nil || !status[0].OK {
-			return corrupt
-		}
-	}
-	f, e := os.Open(dir + "/source")
-	if e != nil {
-		return e
-	}
-	defer f.Close()
-	h := md5.New()
-	n, e := io.Copy(h, f)
-	if e != nil || uint64(n) != d.Size || [16]byte(h.Sum(nil)) != d.MD5 {
-		return corrupt
-	}
-	return nil
 }

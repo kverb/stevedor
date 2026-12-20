@@ -23,4 +23,11 @@ Integration boundary: intake.ts has two append paths after rankCandidatesWithRej
 
 - [x] Replace the two-stream gate with absolute-index H.264 and default-preferred AAC selection. Preserve the six-second CMAF copy profile. Package text subtitles as WebVTT and record every retained, converted and dropped stream. Codec failures participate in candidate fallback and shadow history.
 - [x] Exercise ASS, dual SubRip with PNG, PNG before video, second AAC default, AC-3 only and HEVC locally. Fixtures resume from verified scratch ranges and inspect the committed library manifest or codec failure and next candidate.
-- [ ] Re-trial Southern Charm and Midnight Diner with fresh acquisition and attempt IDs in the isolated lab. Check publication, playlist playback, one and two sidecars respectively, and cover-art accounting. No live infrastructure changed during local verification.
+- [x] Trial report confirms Southern Charm S12E06 published with its sidecar. Midnight Diner stopped at PAR2 verification before packaging.
+
+## PAR2 slice-size revision
+
+- [x] Verify one nonempty source up to 256 GiB via streaming whole-file MD5. Accept any positive multiple-of-four slice size with exactly ceil(file size / slice size) records, at most 32,768. Limit repair to 64 MiB slices. Recheck repaired slices and whole-file digest.
+- [x] Allow at most 64 posted parity files, 80 MiB cumulative parity per recovery pass and 256 recovery packets per parsed set, each one full slice with exponent below 65,535. Serialize parsing and repair. Report par2_unsupported with par2_detail through the existing event schema.
+- [x] Local fixtures cover 10,000,000-byte slices through publication, intact and damaged payloads, a 20 MB recovery volume, exact 64 MiB repair, larger verify-only slices, multiple targets and invalid metadata.
+- [ ] Re-trial Midnight Diner S01E03 DBTV in the isolated lab under fresh acquisition and attempt IDs. Check publication, two WebVTT sidecars and cover-art accounting. Keep Southern Charm as the small-slice regression control. No live changes made locally.
