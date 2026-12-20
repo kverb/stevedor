@@ -24,7 +24,7 @@ func tool(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd.Env = []string{"LC_ALL=C"}
 	return cmd
 }
-func packageFile(ctx context.Context, src, out string) error {
+func (j job) packageFile(ctx context.Context, src, out string) error {
 	f, e := os.Open(src)
 	if e != nil {
 		return e
@@ -82,6 +82,10 @@ func packageFile(ctx context.Context, src, out string) error {
 	for _, sub := range plan.Sidecars {
 		args = append(args, "-map", sub.mapping(), "-c:s", "webvtt", "-f", "webvtt", out+"/"+sub.Name)
 	}
+	if j.progress != nil {
+		j.progress.segments.Store(int64(math.Ceil(duration / 6)))
+		j.progress.update(packagingStage, 0, 1)
+	}
 	cmd := tool(ctx, "ffmpeg", args...)
 	var diagnostic muxDiagnostic
 	cmd.Stderr = &diagnostic
@@ -91,6 +95,7 @@ func packageFile(ctx context.Context, src, out string) error {
 	if _, e = files(out, duration); e != nil {
 		return e
 	}
+	j.progress.update(packagingStage, 1, 1)
 	packaged, e := probePackage(ctx, out, &plan)
 	if e != nil {
 		return e
@@ -167,14 +172,14 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 			return "", e
 		}
 		tmp := j.dir + "/building"
-		e = packageFile(ctx, src, tmp)
+		e = j.packageFile(ctx, src, tmp)
 		if e == unsupported && strings.HasSuffix(src, ".rar") {
 			count, _ := filepath.Glob(j.dir + "/source.part*.rar")
 			path, err := extract(src, j.dir+"/media", len(count))
 			if err != nil {
 				return "", err
 			}
-			e = packageFile(ctx, path, tmp)
+			e = j.packageFile(ctx, path, tmp)
 		}
 		if e != nil {
 			return "", e
@@ -197,6 +202,11 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 	if e != nil {
 		return "", e
 	}
+	var total, uploaded int64
+	for _, o := range m.Files {
+		total += o.Bytes
+	}
+	j.progress.update(uploading, 0, total)
 	if e = j.stage("upload"); e != nil {
 		return "", e
 	}
@@ -209,6 +219,8 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		if e = put(ctx, j.prefix+name, path, digest, size); e != nil {
 			return "", upload
 		}
+		uploaded += size
+		j.progress.update(uploading, uploaded, total)
 		if _, e = db.Exec("INSERT OR REPLACE INTO receipts VALUES(?,?,?,?)", j.id, name, digest, size); e != nil {
 			return "", e
 		}

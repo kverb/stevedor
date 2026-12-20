@@ -27,6 +27,7 @@ type segment struct {
 	ID     string `xml:",chardata"`
 }
 type manifest struct {
+	contentBytes   int64
 	parityIndexes  int
 	segments       []segment
 	volumes, pars  [][]segment
@@ -91,6 +92,7 @@ func parse(s string) (m manifest, e error) {
 				parity = append(parity, id)
 			} else {
 				payload = append(payload, id)
+				m.contentBytes += int64(p.Bytes)
 			}
 		}
 		if par {

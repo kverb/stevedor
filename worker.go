@@ -15,6 +15,10 @@ import (
 )
 
 type job struct {
+	progress                       *attemptProgress
+	contentBytes                   int64
+	decoded                        *int64
+	volumes                        int
 	remote                         bool
 	parityRemaining                *int64 // decoded bytes left for this repair volume, nil for metadata
 	slot                           int
@@ -166,6 +170,7 @@ func (j job) transfer(segments []segment, f *os.File, stats *downloadDetail) err
 			if e == nil && n == end-start && int64(h.Sum32()) == crc {
 				stats.Resumed++
 				stats.Decoded += n
+				j.downloadProgress(n)
 				continue
 			}
 			if _, e = db.Exec("DELETE FROM parts WHERE job=? AND num=?", j.fileID(), a.Number); e != nil {
@@ -263,6 +268,7 @@ func (j job) transfer(segments []segment, f *os.File, stats *downloadDetail) err
 					if e == nil {
 						stats.Fetched++
 						stats.Decoded += int64(len(p.data))
+						j.downloadProgress(int64(len(p.data)))
 						if p.shortCRC {
 							stats.ShortCRC++
 						}
@@ -353,7 +359,9 @@ func (j job) verify(f *os.File, count int) error {
 		return corrupt
 	}
 	// Only a fully assembled payload can enter whole-file verification.
-	if j.slot < 1024 {
+	// Rutter cannot go back to downloading after the first RAR volume.
+	if j.slot < 1024 && (!j.remote || j.slot >= j.volumes) {
+		j.progress.update(verifying, 0, 1)
 		if e = j.stage("verify"); e != nil {
 			return e
 		}

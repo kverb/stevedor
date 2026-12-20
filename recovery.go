@@ -21,6 +21,10 @@ func (j job) fileID() int {
 	return -(j.id*2048 + j.slot)
 }
 func (j job) acquire(m manifest) (string, error) {
+	j.contentBytes = m.contentBytes
+	j.volumes = len(m.volumes)
+	var decoded int64
+	j.decoded = &decoded
 	src := j.dir + "/source"
 	if len(m.volumes) > 0 {
 		for i, parts := range m.volumes {
@@ -44,20 +48,27 @@ func (j job) acquire(m manifest) (string, error) {
 		return "", corrupt
 	}
 	if string(sig[:]) == "Rar!" {
+		j.progress.update(verifying, 1, 2)
 		if e = j.stage("extract"); e != nil {
 			return "", e
 		}
 		expected := max(1, len(m.volumes))
 		if path, e := extract(src, "", expected); e == nil {
+			j.progress.update(verifying, 1, 1)
 			return path, nil
 		} else if e != unsupported {
 			return "", e
 		}
-		return extract(src, j.dir+"/media", expected)
+		path, err := extract(src, j.dir+"/media", expected)
+		if err == nil {
+			j.progress.update(verifying, 1, 1)
+		}
+		return path, err
 	}
 	if len(m.volumes) > 0 {
 		return "", unsupported
 	}
+	j.progress.update(verifying, 1, 1)
 	return src, nil
 }
 func (j job) fetchFile(m manifest, src string) error {
@@ -72,9 +83,14 @@ func (j job) fetchFile(m manifest, src string) error {
 	if e = j.download(m, f); e != nil {
 		return e
 	}
+	// Each RAR volume is verified inline. Reserve one file for extraction.
+	if j.volumes > 0 {
+		j.progress.update(verifying, int64(j.slot), int64(j.volumes+1))
+	}
 	if len(m.pars) == 0 {
 		return nil
 	}
+	j.progress.update(verifying, 1, 2)
 	return j.recover(m)
 }
 func extract(src, dst string, expected int) (string, error) {

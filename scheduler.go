@@ -96,6 +96,11 @@ func pick(running map[int]bool, origin string) (job, error) {
 		q += " AND id NOT IN (" + strings.Join(skip, ",") + ")"
 	}
 	e := db.QueryRow(q+" ORDER BY state='waiting',priority DESC,id LIMIT 1", origin).Scan(&j.id, &j.gen, &j.attempt, &j.acq, &j.nzb, &j.remote)
+	if e == nil && j.remote {
+		v, _ := liveProgress.LoadOrStore(j.attempt, &attemptProgress{})
+		j.progress = v.(*attemptProgress)
+		j.progress.update(downloading, 0, 1)
+	}
 	return j, e
 }
 func daemon() {

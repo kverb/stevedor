@@ -15,10 +15,11 @@ import (
 
 // One in-memory Worker attempt for offline use. Restart to reset it.
 type simulatedWorker struct {
-	mu    sync.Mutex
-	token string
-	offer assignment
-	state string
+	mu      sync.Mutex
+	token   string
+	offer   assignment
+	state   string
+	reports []agentReport
 }
 
 func simulateWorker() error {
@@ -107,6 +108,11 @@ func (s *simulatedWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(409)
 		return
 	default:
+		if b.Progress != nil && (*b.Progress < 0 || *b.Progress > 100) {
+			w.WriteHeader(400)
+			return
+		}
+		s.reports = append(s.reports, b)
 		s.state = b.State
 	}
 	log.Printf("Worker simulator %q generation %d: %s", b.Attempt, b.Generation, s.state)

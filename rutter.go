@@ -29,9 +29,10 @@ type assignment struct {
 }
 type agentReport struct {
 	attemptKey
-	State  string       `json:"state,omitempty"`
-	Reason string       `json:"reason,omitempty"`
-	Commit *agentCommit `json:"commit,omitempty"`
+	Progress *int         `json:"progress,omitempty"`
+	State    string       `json:"state,omitempty"`
+	Reason   string       `json:"reason,omitempty"`
+	Commit   *agentCommit `json:"commit,omitempty"`
 }
 type agentCommit struct {
 	Prefix   string        `json:"prefix"`
@@ -183,8 +184,9 @@ func (r *rutterClient) run() {
 func (r *rutterClient) sync() error {
 	rows, e := db.Query(`SELECT a.id,a.retries FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
  WHERE origin=? AND phase NOT IN ('done','fenced') AND due<=unixepoch()
- AND (phase!='active' OR reached>sent OR j.state IN ('failed','cancelled','committing'))
- ORDER BY a.id LIMIT 50`, r.origin)
+ AND (phase!='active' OR reached>sent OR j.state IN ('failed','cancelled','committing',
+ 'download','verify','par2_verify','extract','package','upload'))
+ ORDER BY (phase='active' AND reached=sent AND j.state NOT IN ('failed','cancelled','committing')),a.id LIMIT 50`, r.origin)
 	if e != nil {
 		return e
 	}
@@ -217,11 +219,11 @@ func (r *rutterClient) sync() error {
 
 func (r *rutterClient) advance(id int64) error {
 	var a assignment
-	var phase, state, reason string
+	var phase, state, reason, token string
 	var sent, reached, jobID int
 	e := db.QueryRow(`SELECT a.attempt,a.generation,request_id,phase,coalesce(a.job,0),sent,reached,
- coalesce(j.state,''),coalesce(j.reason,a.reason) FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
- WHERE a.id=? AND origin=?`, id, r.origin).Scan(&a.Attempt, &a.Generation, &a.Request, &phase, &jobID, &sent, &reached, &state, &reason)
+ coalesce(j.state,''),coalesce(j.reason,a.reason),coalesce(j.attempt,'') FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
+ WHERE a.id=? AND origin=?`, id, r.origin).Scan(&a.Attempt, &a.Generation, &a.Request, &phase, &jobID, &sent, &reached, &state, &reason, &token)
 	if e != nil {
 		return e
 	}
@@ -234,7 +236,10 @@ func (r *rutterClient) advance(id int64) error {
 		_, e = enqueue(command{CommandID: key, Op: "assign", Acquisition: key, Attempt: key, Generation: a.Generation, Revision: 1, NZB: a.XML}, id)
 		return e
 	}
+	v, _ := liveProgress.Load(token)
+	p, _ := v.(*attemptProgress)
 	route := "report"
+	stage := sent
 	report := agentReport{attemptKey: a.attemptKey}
 	switch {
 	case phase == "claim":
@@ -243,7 +248,9 @@ func (r *rutterClient) advance(id int64) error {
 		}
 		route = "claim"
 	case sent < reached:
-		report.State = agentStages[sent+1]
+		stage++
+		report.State = agentStages[stage]
+		report.Progress = p.sample(stage, jobID)
 	case phase == "failure" || state == "failed" || state == "cancelled":
 		if reason == "" {
 			reason = "cancelled"
@@ -255,7 +262,15 @@ func (r *rutterClient) advance(id int64) error {
 			return e
 		}
 	default:
-		return nil
+		if p == nil || time.Now().Before(p.next) {
+			return nil
+		}
+		p.next = time.Now().Add(10 * time.Second)
+		report.Progress = p.sample(stage, jobID)
+		if report.Progress == nil || *report.Progress+1 <= p.acknowledged[stage] {
+			return nil
+		}
+		report.State = agentStages[stage]
 	}
 	e = r.call(route, report, func(d *json.Decoder) error {
 		var ack struct {
@@ -280,6 +295,7 @@ func (r *rutterClient) advance(id int64) error {
 	})
 	if e == superseded {
 		log.Printf("Rutter delivery %d fenced during %s", id, route)
+		liveProgress.Delete(token)
 		return finishRemote(id, jobID, true)
 	}
 	if e != nil {
@@ -289,9 +305,14 @@ func (r *rutterClient) advance(id int64) error {
 	case route == "claim":
 		_, e = db.Exec("UPDATE rutter_attempts SET phase='claimed',retries=0,due=0 WHERE id=?", id)
 	case report.Commit != nil || report.State == "failed":
+		liveProgress.Delete(token)
 		return finishRemote(id, jobID, false)
 	default:
-		_, e = db.Exec("UPDATE rutter_attempts SET sent=sent+1,retries=0,due=0 WHERE id=?", id)
+		if report.Progress != nil {
+			p.acknowledged[stage] = *report.Progress + 1
+			p.next = time.Now().Add(10 * time.Second)
+		}
+		_, e = db.Exec("UPDATE rutter_attempts SET sent=?,retries=0,due=0 WHERE id=?", stage, id)
 	}
 	return e
 }

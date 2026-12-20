@@ -104,6 +104,14 @@ func TestRutterLoop(t *testing.T) {
 	mustRemote(t, e)
 	mustRemote(t, j.stage("download"))
 	mustRemote(t, r.sync())
+	j.progress.update(downloading, 43, 100)
+	mustRemote(t, r.sync())
+	if len(bodies) != 2 {
+		t.Fatal("progress sent inside throttle interval")
+	}
+	j.progress.next = time.Time{}
+	j.progress.update(downloading, 20, 100)
+	mustRemote(t, r.sync())
 	mustRemote(t, db.Close())
 	mustRemote(t, open())
 	mustRemote(t, r.poll())
@@ -131,11 +139,33 @@ func TestRutterLoop(t *testing.T) {
 	remoteCheck(t, "SELECT state FROM jobs", "complete")
 	remoteCheck(t, "SELECT count(*) FROM jobs", "1")
 	remoteCheck(t, "SELECT count(*) FROM library", "0")
-	if claims.Load() != 1 || commits.Load() != 2 || len(bodies) != 8 {
+	if claims.Load() != 1 || commits.Load() != 2 || len(bodies) != 9 {
 		t.Fatal(claims.Load(), commits.Load(), len(bodies))
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.reports) != 6 {
+		t.Fatal(w.reports)
+	}
+	for i, report := range w.reports {
+		if report.State == "committing" {
+			if report.Progress != nil {
+				t.Fatal("unexpected commit progress")
+			}
+			continue
+		}
+		if report.Progress == nil || *report.Progress < 0 || *report.Progress >= 100 {
+			t.Fatalf("invalid progress for %s: %v", report.State, report.Progress)
+		}
+		if i > 0 && w.reports[i-1].State == report.State && *w.reports[i-1].Progress > *report.Progress {
+			t.Fatal("progress regressed")
+		}
+	}
+	if *w.reports[0].Progress != 0 || *w.reports[1].Progress != 43 || *w.reports[4].Progress != 99 {
+		t.Fatal("wrong download or upload progress")
+	}
 	var previous []byte
-	for _, want := range []string{"", "downloading", "verifying", "packaging", "uploading", "committing", "", ""} {
+	for _, want := range []string{"", "downloading", "downloading", "verifying", "packaging", "uploading", "committing", "", ""} {
 		raw := <-bodies
 		var msg struct {
 			ID         string `json:"attempt_id"`
@@ -357,4 +387,100 @@ func TestRutterDaemonFailure(t *testing.T) {
 		t.Fatal("no failure report")
 	}
 	remoteCheck(t, "SELECT reason FROM jobs", "unsupported_video_codec")
+}
+
+func TestRutterProgressRetryAndUnknownStage(t *testing.T) {
+	fixture(t)
+	w := workerFixture(largeNZB(1))
+	var reject atomic.Bool
+	r := remoteFixture(t, http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
+		if reject.Swap(false) {
+			out.WriteHeader(503)
+			return
+		}
+		w.ServeHTTP(out, req)
+	}))
+	mustRemote(t, r.poll())
+	for range 2 {
+		mustRemote(t, r.sync())
+	}
+	j, e := pick(nil, r.origin)
+	mustRemote(t, e)
+	mustRemote(t, j.stage("download"))
+	mustRemote(t, r.sync())
+	j.progress.update(downloading, 1, 2)
+	j.progress.next = time.Time{}
+	reject.Store(true)
+	mustRemote(t, r.sync())
+	remoteCheck(t, "SELECT retries FROM rutter_attempts", "1")
+	_, e = db.Exec("UPDATE rutter_attempts SET due=0")
+	mustRemote(t, e)
+	j.progress.next = time.Time{}
+	mustRemote(t, r.sync())
+	remoteCheck(t, "SELECT sent FROM rutter_attempts", "1")
+	remoteCheck(t, "SELECT retries FROM rutter_attempts", "0")
+	// Catch up through stages with no measurements, then finish the failed job.
+	mustRemote(t, j.stage("package"))
+	mustRemote(t, j.fail("failed", processing))
+	for range 3 {
+		mustRemote(t, r.sync())
+	}
+	remoteCheck(t, "SELECT phase FROM rutter_attempts", "done")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state != "failed" || len(w.reports) != 4 || w.reports[1].Progress == nil || *w.reports[1].Progress != 50 ||
+		w.reports[2].Progress != nil || w.reports[3].Progress != nil {
+		t.Fatal(w.state, w.reports)
+	}
+}
+
+func TestProgressMeasurements(t *testing.T) {
+	fixture(t)
+	xml := `<nzb><file subject="a.part01.rar"><segments><segment number="1" bytes="30">article-1@fixture</segment></segments></file>
+ <file subject="a.part02.rar"><segments><segment number="2" bytes="70">article-2@fixture</segment></segments></file>
+ <file subject="a.par2"><segments><segment number="1" bytes="200">c@x</segment></segments></file></nzb>`
+	w := workerFixture(xml)
+	r := remoteFixture(t, w)
+	mustRemote(t, r.poll())
+	for range 2 {
+		mustRemote(t, r.sync())
+	}
+	j, e := pick(nil, r.origin)
+	mustRemote(t, e)
+	defer liveProgress.Delete(j.attempt)
+	j.dir = "scratch/1"
+	mustRemote(t, os.MkdirAll(j.dir, 0700))
+	m, e := parse(xml)
+	mustRemote(t, e)
+	p := j.progress
+	articleServer(t, func(n int) []byte {
+		size := 30
+		if n == 2 {
+			size = 15
+			var reached int
+			if err := db.QueryRow("SELECT reached FROM rutter_attempts").Scan(&reached); err != nil || reached != downloading {
+				t.Errorf("advanced before last volume: %d, %v", reached, err)
+			}
+		}
+		return post(make([]byte, size), n, 0, size)
+	})
+	// Both volumes verify, then the fixture fails the archive signature check.
+	if _, e = j.acquire(m); e != unsupported {
+		t.Fatal(e)
+	}
+	remoteCheck(t, "SELECT reached FROM rutter_attempts", "2")
+	if got := p.sample(downloading, 1); got == nil || *got != 45 {
+		t.Fatal(got)
+	}
+	if got := p.sample(verifying, 1); got == nil || *got != 66 {
+		t.Fatal(got)
+	}
+	mustRemote(t, os.MkdirAll("scratch/1/building", 0700))
+	for _, name := range []string{"init.mp4", "seg00000.m4s", "seg00001.m4s"} {
+		mustRemote(t, os.WriteFile("scratch/1/building/"+name, nil, 0600))
+	}
+	p.segments.Store(5)
+	if got := p.sample(packagingStage, 1); got == nil || *got != 40 {
+		t.Fatal(got)
+	}
 }
