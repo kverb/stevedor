@@ -1,0 +1,346 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+const agentHeader = "X-Rutter-Agent-Token"
+
+type attemptKey struct {
+	Attempt    string `json:"attempt_id"`
+	Generation int    `json:"generation"`
+}
+type assignment struct {
+	attemptKey
+	Request int64  `json:"request_id"`
+	Name    string `json:"nzb_name"`
+	XML     string `json:"nzb_xml"`
+}
+type agentReport struct {
+	attemptKey
+	State  string       `json:"state,omitempty"`
+	Reason string       `json:"reason,omitempty"`
+	Commit *agentCommit `json:"commit,omitempty"`
+}
+type agentCommit struct {
+	Prefix   string        `json:"prefix"`
+	Manifest agentManifest `json:"manifest"`
+}
+type agentManifest struct {
+	Files    []agentFile     `json:"files"`
+	Probe    json.RawMessage `json:"probe"`
+	Sidecars []agentFile     `json:"sidecars"`
+	Format   string          `json:"format"`
+	Size     int64           `json:"size_bytes"`
+}
+type agentFile struct {
+	Path     string `json:"path"`
+	Size     int64  `json:"size"`
+	Digest   string `json:"digest"`
+	Language string `json:"language,omitempty"`
+}
+
+var agentStages = [...]string{"claimed", "downloading", "verifying", "packaging", "uploading", "committing"}
+
+type rutterClient struct {
+	origin, token string
+	interval      time.Duration
+	sinkReady     bool
+	http          *http.Client
+}
+
+func configuredRutter() (*rutterClient, error) {
+	origin := strings.TrimRight(os.Getenv("RUTTER_URL"), "/")
+	token := os.Getenv("RUTTER_AGENT_TOKEN")
+	if origin == "" || token == "" {
+		return nil, nil
+	}
+	u, e := url.Parse(origin)
+	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("invalid RUTTER_URL")
+	}
+	local := u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
+	if u.Scheme != "https" && !(local && u.Scheme == "http") {
+		return nil, errors.New("RUTTER_URL requires HTTPS outside loopback")
+	}
+	seconds := number(os.Getenv("RUTTER_POLL_SECONDS"))
+	if seconds < 0 || seconds > int64((1<<63-1)/time.Second) {
+		seconds = 30
+	}
+	return &rutterClient{
+		origin: origin, token: token, sinkReady: local || os.Getenv("S3_ENDPOINT") != "", interval: time.Duration(max(seconds, 10)) * time.Second,
+		http: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}, nil
+}
+
+var superseded = errors.New("attempt superseded")
+
+func (r *rutterClient) call(route string, body any, decode func(*json.Decoder) error) error {
+	method := http.MethodGet
+	var reader io.Reader
+	if body != nil {
+		data, e := json.Marshal(body)
+		if e != nil {
+			return e
+		}
+		reader = bytes.NewReader(data)
+		method = http.MethodPost
+	}
+	req, e := http.NewRequest(method, r.origin+"/api/agent/"+route, reader)
+	if e != nil {
+		return e
+	}
+	req.Header.Set(agentHeader, r.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, e := r.http.Do(req)
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 409 && body != nil {
+		return superseded
+	}
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s HTTP %d", route, resp.StatusCode)
+	}
+	limit := int64(65536)
+	if body == nil {
+		// Up to 25 offers, allowing six bytes per escaped input byte.
+		limit = 25*(6*8<<20) + 65536
+	}
+	return decode(json.NewDecoder(io.LimitReader(resp.Body, limit)))
+}
+
+func (r *rutterClient) poll() error {
+	return r.call("assignments", nil, func(d *json.Decoder) error {
+		// Decode one payload at a time. Only a successful claim can create a job.
+		for _, want := range []any{json.Delim('{'), "assignments", json.Delim('[')} {
+			if tok, e := d.Token(); e != nil || tok != want {
+				return errors.New("invalid assignments")
+			}
+		}
+		for d.More() {
+			var a assignment
+			if e := d.Decode(&a); e != nil {
+				return e
+			}
+			if a.Attempt == "" || len(a.Attempt) > 256 || a.Generation <= 0 || a.Request <= 0 {
+				return errors.New("invalid assignment identity")
+			}
+			if _, e := db.Exec(`INSERT INTO rutter_attempts(origin,attempt,generation,request_id,nzb)
+    VALUES(?,?,?,?,?) ON CONFLICT(origin,attempt,generation) DO NOTHING`, r.origin, a.Attempt, a.Generation, a.Request, a.XML); e != nil {
+				return e
+			}
+		}
+		for _, want := range []json.Delim{']', '}'} {
+			if tok, e := d.Token(); e != nil || tok != want {
+				return errors.New("incomplete assignments")
+			}
+		}
+		return nil
+	})
+}
+
+func retryDelay(n int) time.Duration { return time.Second << min(n, 8) }
+
+func (r *rutterClient) run() {
+	go func() {
+		for failures := 0; ; {
+			delay := r.interval
+			if e := r.poll(); e != nil {
+				log.Printf("Rutter poll: %v", e)
+				delay = max(delay, retryDelay(failures+4))
+				failures++
+			} else {
+				failures = 0
+			}
+			time.Sleep(delay)
+		}
+	}()
+	for {
+		if e := r.sync(); e != nil {
+			log.Printf("Rutter sync: %v", e)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// A single sender owns the acknowledgement cursor. Never hold SQLite
+// rows or a transaction while waiting for the Worker.
+func (r *rutterClient) sync() error {
+	rows, e := db.Query(`SELECT a.id,a.retries FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
+ WHERE origin=? AND phase NOT IN ('done','fenced') AND due<=unixepoch()
+ AND (phase!='active' OR reached>sent OR j.state IN ('failed','cancelled','committing'))
+ ORDER BY a.id LIMIT 50`, r.origin)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	type pending struct {
+		id      int64
+		retries int
+	}
+	var todo []pending
+	for rows.Next() {
+		var p pending
+		if e = rows.Scan(&p.id, &p.retries); e != nil {
+			return e
+		}
+		todo = append(todo, p)
+	}
+	if e = rows.Err(); e != nil {
+		return e
+	}
+	for _, p := range todo {
+		if e = r.advance(p.id); e != nil {
+			log.Printf("Rutter delivery %d: %v", p.id, e)
+			if _, e = db.Exec("UPDATE rutter_attempts SET retries=retries+1,due=? WHERE id=?", time.Now().Add(retryDelay(p.retries)).Unix(), p.id); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+func (r *rutterClient) advance(id int64) error {
+	var a assignment
+	var phase, state, reason string
+	var sent, reached, jobID int
+	e := db.QueryRow(`SELECT a.attempt,a.generation,request_id,phase,coalesce(a.job,0),sent,reached,
+ coalesce(j.state,''),coalesce(j.reason,a.reason) FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
+ WHERE a.id=? AND origin=?`, id, r.origin).Scan(&a.Attempt, &a.Generation, &a.Request, &phase, &jobID, &sent, &reached, &state, &reason)
+	if e != nil {
+		return e
+	}
+	if phase == "claimed" {
+		if e = db.QueryRow("SELECT nzb FROM rutter_attempts WHERE id=?", id).Scan(&a.XML); e != nil {
+			return e
+		}
+		// Keep opaque Worker IDs out of filesystem paths and local command tokens.
+		key := "rutter-" + sha256Hex([]byte(fmt.Sprintf("%s\x00%s\x00%d", r.origin, a.Attempt, a.Generation)))
+		_, e = enqueue(command{CommandID: key, Op: "assign", Acquisition: key, Attempt: key, Generation: a.Generation, Revision: 1, NZB: a.XML}, id)
+		return e
+	}
+	route := "report"
+	report := agentReport{attemptKey: a.attemptKey}
+	switch {
+	case phase == "claim":
+		if !r.sinkReady {
+			return errors.New("remote claim requires S3_ENDPOINT")
+		}
+		route = "claim"
+	case sent < reached:
+		report.State = agentStages[sent+1]
+	case phase == "failure" || state == "failed" || state == "cancelled":
+		if reason == "" {
+			reason = "cancelled"
+		}
+		report.State, report.Reason = "failed", reason
+	case state == "committing":
+		report.Commit, e = sealedCommit(jobID)
+		if e != nil {
+			return e
+		}
+	default:
+		return nil
+	}
+	e = r.call(route, report, func(d *json.Decoder) error {
+		var ack struct {
+			attemptKey
+			OK, Ignored bool
+			Request     int64 `json:"request_id"`
+			State       string
+		}
+		if e := d.Decode(&ack); e != nil {
+			return e
+		}
+		if !ack.OK {
+			return errors.New("missing Worker acknowledgement")
+		}
+		if ack.Ignored {
+			return superseded
+		}
+		if route == "claim" && (ack.attemptKey != a.attemptKey || ack.Request != a.Request || ack.State != "claimed") {
+			return errors.New("claim identity mismatch")
+		}
+		return nil
+	})
+	if e == superseded {
+		log.Printf("Rutter delivery %d fenced during %s", id, route)
+		return finishRemote(id, jobID, true)
+	}
+	if e != nil {
+		return e
+	}
+	switch {
+	case route == "claim":
+		_, e = db.Exec("UPDATE rutter_attempts SET phase='claimed',retries=0,due=0 WHERE id=?", id)
+	case report.Commit != nil || report.State == "failed":
+		return finishRemote(id, jobID, false)
+	default:
+		_, e = db.Exec("UPDATE rutter_attempts SET sent=sent+1,retries=0,due=0 WHERE id=?", id)
+	}
+	return e
+}
+
+func finishRemote(id int64, jobID int, fenced bool) error {
+	tx, e := db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	phase := "done"
+	if fenced {
+		phase = "fenced"
+		_, e = tx.Exec("UPDATE jobs SET state='cancelled',reason='superseded' WHERE id=? AND state NOT IN ('failed','cancelled','complete')", jobID)
+	} else {
+		_, e = tx.Exec("UPDATE jobs SET state='complete' WHERE id=? AND state='committing'", jobID)
+	}
+	if e != nil {
+		return e
+	}
+	if _, e = tx.Exec("UPDATE rutter_attempts SET phase=?,nzb=NULL WHERE id=?", phase, id); e != nil {
+		return e
+	}
+	if _, e = tx.Exec("UPDATE events SET acked=1 WHERE job=?", jobID); e != nil {
+		return e
+	}
+	return tx.Commit()
+}
+
+func sealedCommit(jobID int) (*agentCommit, error) {
+	var raw string
+	if e := db.QueryRow("SELECT manifest FROM packaged WHERE job=?", jobID).Scan(&raw); e != nil {
+		return nil, e
+	}
+	var out output
+	if e := json.Unmarshal([]byte(raw), &out); e != nil {
+		return nil, e
+	}
+	m := agentManifest{Probe: out.Probe, Format: "cmaf", Sidecars: []agentFile{}}
+	for _, f := range out.Files {
+		file := agentFile{Path: f.Name, Size: f.Bytes, Digest: f.SHA256}
+		m.Files = append(m.Files, file)
+		m.Size += f.Bytes
+		for _, sub := range out.Streams.Sidecars {
+			if sub.Name == f.Name {
+				file.Language = sub.Language
+				m.Sidecars = append(m.Sidecars, file)
+			}
+		}
+	}
+	return &agentCommit{out.Prefix, m}, nil
+}

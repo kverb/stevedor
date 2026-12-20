@@ -2,19 +2,19 @@
 
 The writable project starts with only the brief. Inspected neighboring Rutter DESIGN, intake/rank, scheduler, D1 0044/0057, transcode agent and proxy. Keep siblings unchanged. Build a standalone CGO-free binary with modernc SQLite (same version as proxy), bounded workers and external ffprobe/FFmpeg.
 
-- [x] M1 Local control simulator with transactional command revisions, durable jobs, article checkpoints, events and commit guard. Verified TLS BODY, yEnc, direct MKV, six-second CMAF, immutable prefix, local sink and signed PUT. Verified DB reopen after upload failure and local playback. SIGKILL during BODY and playlist PUT, then 503 and retry passed. Real R2 and lost remote commit acknowledgement remain untested.
+- [x] M1 Local control simulator with transactional command revisions, durable jobs, article checkpoints, events and commit guard. Verified TLS BODY, yEnc, direct MKV, six-second CMAF, immutable prefix, local sink and signed PUT. Verified DB reopen after upload failure and local playback. SIGKILL during BODY and playlist PUT, then 503 and retry passed. Real R2 remains untested. See Phase 2 for lost acknowledgement coverage.
 - [ ] M2 Evaluate embedded repair and archive readers against fixtures. Fail closed on unsupported inputs. Defer speculative reads.
-- [ ] M3 Consume ordered, quality-gated decisions, deduplicate payloads, record outcomes and test fallback. Add remote control and reporting. Production requires coordinated Worker changes.
+- [x] M3 Consume ordered, quality-gated decisions, deduplicate payloads, record outcomes and test fallback. Add remote control and reporting.
 - [ ] M4 Measure before enabling overlap or scripts.
 
-Integration boundary: intake.ts has two append paths after rankCandidatesWithRejected and dispatch safety checks. Select exactly one backend there, default NZBGet. Native needs separate attempts exempt from scheduler.ts ghost/vanish sweep, linked to requests, ranked_sets.search_run_id and pick_outcomes. Use X-Rutter-Agent-Token like client.go and a generation-checked commit to stream_packages with source_key, prefix and normalized probe. Simulate locally until Worker support exists. Keep gateway attribution unknown. Avoid production calls.
+Integration boundary in Rutter 775dfbd, migration 0074. Rutter owns backend selection, attempts, fallback and generation-checked publication to stream_packages. Stevedor uses the assignments, claim and report routes. Keep the NZBGet path available and gateway attribution unknown. Avoid production calls.
 
 ## Progress after initial slice
 
 - [x] M2 single-source PAR2 parse/verify/repair and MD5 recheck with joamag v0.1.0 (Apache 2.0). gopar reads entire source files in decoder.go. Chose rardecode/v2 v2.4.6 (BSD) for checksum verification, stored seek and bounded compressed extraction. Local threshold and RAR4 fixtures pass.
 - [ ] M2 independent PAR2 fixtures, multiple sets/files, damaged packet selection, cancellation during repair, solid/RAR5/compressed corpus, early proof.
 - [x] M3 local ranked history, quality gates, exact A/B/C skip, compatibility-only shadow score, byte counters, authenticated control, TLS NZBGet dispatch selector with uncertain-outcome fence.
-- [ ] M3 production Worker integration, D1 commit and replay, normalized probe and sidecar rules, live gateway correlation and cohort evaluation. Keep disabled until verified.
+- [ ] M3 verify D1 publication and replay on staging, live gateway correlation and cohort evaluation. Keep polling opt-in.
 - [x] Verified cross-volume stored reads and HTTP HEAD, 206, 416. Exercised weighted pool ordering, low disk, overlap and holes. Verified 312 frames, 11 normal and race-enabled tests, go vet, both static Linux builds.
 - [ ] Operational hardening before rollout includes hard disk reservations across jobs, true in-flight budgets, automatic processing backoff, package timeline and codec checks, original asset support, orphan cleanup and production-scale throughput/RSS. Exercise concurrent control and lost acknowledgements against a staging Worker.
 - [ ] M4 retain the current sequential packaging default. Collect representative baseline data before optimizing. Scripts, distributed work and external telemetry exporters remain disabled.
@@ -52,3 +52,10 @@ Integration boundary: intake.ts has two append paths after rankCandidatesWithRej
 - [x] Require complete per-file payload counts and contiguous byte coverage before PAR2. Report logical outcomes and failed segment samples via download_detail. Distinguish unavailable articles from corrupt articles and structural assembly failures.
 - [x] Compare a shuffled 3,072-article TLS fixture byte-for-byte after daemon SIGKILL and checkpoint corruption. Confirm a refused subset and a sparse file with all segment numbers stop before parity.
 - [ ] Re-trial Bad Day and Pickpocket with fresh IDs in the isolated lab. For Bad Day, inspect source download_detail for 2,566 completed segments, 1,970,291,327 decoded bytes, zero missing and the unpadded_crc_articles count. Compare against the previous 170-article gap. The trial trailers were unavailable locally, so the poster-specific cause is unconfirmed. Verify AV1 publication and compare the HEVC control with its known-good output.
+
+## M3 Phase 2 polling client
+
+- [x] Review Worker routes and tests at Rutter 775dfbd (migration 0074). The Worker owns fallback and finalize. Duplicate claims can return 409.
+- [x] Persist offers, acknowledged claims and a monotonic stage cursor in SQLite. Bind each job to its Worker origin and attempt generation. Reuse local assignment and scheduling with no new dependencies.
+- [x] Send authenticated reports independently from execution. Hold uploaded jobs until commit or replay acknowledgement. Fence 409 and ignored attempts.
+- [x] Verified loopback Worker, restart, lost commit response, stale claims and reports, poll outage, and a daemon retry after 503 with precise codec failure. Both full suites, vet and static Linux amd64 and arm64 builds passed. Live verification remains pending.

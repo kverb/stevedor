@@ -19,6 +19,9 @@ import (
 
 //go:embed 001.sql
 var schema string
+
+//go:embed 002.sql
+var remoteSchema string
 var db *sql.DB
 var safe = regexp.MustCompile("^[a-zA-Z0-9_-]{1,80}$")
 
@@ -44,10 +47,13 @@ func open() error {
 		return err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(schema)
+	_, err = db.Exec(schema + "\n" + remoteSchema)
 	return err
 }
 func apply(c command) (string, error) {
+	return enqueue(c, 0)
+}
+func enqueue(c command, remoteID int64) (string, error) {
 	if !safe.MatchString(c.CommandID) || !safe.MatchString(c.Attempt) || c.Revision < 1 || c.Generation < 1 {
 		return "", errors.New("invalid command")
 	}
@@ -75,7 +81,22 @@ func apply(c command) (string, error) {
 		}
 		m, e := parse(c.NZB)
 		if e != nil {
+			if remoteID != 0 {
+				if _, err := tx.Exec("UPDATE rutter_attempts SET phase='failure',reason=?,nzb=NULL WHERE id=?", e.Error(), remoteID); err != nil {
+					return "", err
+				}
+				return "rejected", tx.Commit()
+			}
 			return "", e
+		}
+		if remoteID == 0 {
+			var managed bool
+			if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs j JOIN rutter_attempts a ON j.id=a.job WHERE j.attempt=?)", c.Attempt).Scan(&managed); e != nil {
+				return "", e
+			}
+			if managed {
+				return "", errors.New("worker_managed_attempt")
+			}
 		}
 		var max, rev int
 		if e = tx.QueryRow("SELECT coalesce(max(generation),0),coalesce(max(revision),0) FROM jobs WHERE attempt=?", c.Attempt).Scan(&max, &rev); e != nil {
@@ -98,7 +119,10 @@ func apply(c command) (string, error) {
 			return "", errors.New("unknown op")
 		}
 		filter := map[string]string{"resume": " AND state='paused'", "retry_stage": " AND state='failed' AND id=(SELECT max(j.id) FROM jobs j WHERE j.acquisition=jobs.acquisition)", "pause": " AND state!='failed'"}[c.Op]
-		res, e = tx.Exec("UPDATE jobs SET revision=?,"+change+" WHERE attempt=? AND generation=? AND revision<? AND state NOT IN ('cancelled','complete')"+filter, c.Revision, c.Attempt, c.Generation, c.Revision)
+		if c.Op == "retry_stage" {
+			filter += " AND NOT EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id)"
+		}
+		res, e = tx.Exec("UPDATE jobs SET revision=?,"+change+" WHERE attempt=? AND generation=? AND revision<? AND state NOT IN ('cancelled','complete','committing')"+filter, c.Revision, c.Attempt, c.Generation, c.Revision)
 		if e != nil {
 			return "", e
 		}
@@ -122,6 +146,11 @@ func apply(c command) (string, error) {
 			return "", e
 		}
 		id, _ := res.LastInsertId()
+		if remoteID != 0 {
+			if _, e = tx.Exec("UPDATE rutter_attempts SET job=?,phase='active',nzb=NULL WHERE id=?", id, remoteID); e != nil {
+				return "", e
+			}
+		}
 		if _, e = tx.Exec("INSERT INTO events(job,kind) VALUES(?,'queued')", id); e != nil {
 			return "", e
 		}
@@ -190,7 +219,11 @@ func serve(token string) {
 func main() {
 	syscall.Umask(0077)
 	if len(os.Args) != 2 {
-		log.Fatal("dispatch | command | snapshot | events | history | stages | report | summary | daemon | once")
+		log.Fatal("dispatch | command | snapshot | events | history | stages | report | summary | daemon | once | simulate-worker")
+	}
+	if os.Args[1] == "simulate-worker" {
+		check(simulateWorker())
+		return
 	}
 	if e := open(); e != nil {
 		log.Fatal(e)

@@ -1,6 +1,6 @@
 # Stevedor
 
-Linux NZB acquisition daemon and local Rutter control simulator. **Lab only.** SQLite owns the simulated library transaction. No Worker routes, D1 writes, changes to Rutter or live deployment are included. See [the implementation checklist](PLAN.md).
+Linux NZB acquisition daemon with optional Rutter Worker polling and standalone local control. Polling is disabled by default. The Worker owns remote publication. SQLite owns the local library simulation. See [the implementation checklist](PLAN.md).
 
 ## Build and verify
 
@@ -23,7 +23,7 @@ A local non-race run processed 513,899 source bytes in 0.211 s (~2.44 MB/s inclu
 
 ## Local operation
 
-Run from a private, persistent, single-agent directory. Every invocation opens queue.db there and applies embedded 001.sql. Keep the database, WAL, scratch and objects together. These contain private posting information. Use a separate directory per lab and keep the bucket, agent ID and gateway stable. Set environment variables from agent.env.example through a trusted service manager. The gateway must use verified TLS. Missing credentials fail closed.
+Run from a private, persistent, single-agent directory. Queue commands open queue.db there and apply the embedded, additive 001.sql and 002.sql migrations. Keep the database, WAL, scratch and objects together. These contain private posting information. Use a separate directory per lab and keep the bucket, agent ID and gateway stable. Set environment variables from agent.env.example through a trusted service manager. The gateway must use verified TLS. Missing credentials fail closed.
 
 For an authorized local NZB and a configured test gateway, with the binary on PATH, submit an explicit native attempt.
 
@@ -46,7 +46,42 @@ stevedor summary
 
 Use daemon instead of once for continuous processing. Without S3_ENDPOINT, inspect objects/native/pick1/1/playlist.m3u8. With a trusted HTTPS S3 endpoint, set all S3 fields and restrict credentials to a disposable bucket. The agent uploads segments and init before playlist and package.json, checks metadata SHA-256 and length via HEAD, and records receipts. It uses single PUTs. Never reuse an attempt/generation prefix across databases.
 
-### Backend and queue contract
+## Rutter polling
+
+Set both `RUTTER_URL` (Worker base URL) and `RUTTER_AGENT_TOKEN` in the private service environment and restart `stevedor daemon`. Keep the token separate from `CONTROL_TOKEN`. Use HTTPS outside loopback and configure the existing S3 credentials and bucket for the target environment. Without an S3 endpoint, the daemon permits new remote claims and execution only on loopback to avoid publishing local-only files. Keep the origin and bucket stable through restarts.
+
+The daemon polls `GET /api/agent/assignments` immediately and then every `RUTTER_POLL_SECONDS` (default 30, minimum 10). It sends `X-Rutter-Agent-Token` on every request and refuses redirects. Either missing variable disables polling. Local control remains available and `once` skips remote jobs. The Worker selects the backend for its requests. `BACKEND` continues to control the local dispatch command.
+
+* An offer is durable before `POST /api/agent/claim`. Only an acknowledged claim enters the native queue. Repeated offers for the same Worker, attempt and generation are skipped. The local attempt and acquisition IDs use a hash of that tuple so opaque IDs stay out of paths. Reports carry the original ID and generation.
+* SQLite records the furthest stage reached and the last stage acknowledged. The sender catches up in order through downloading, verifying, packaging, uploading and committing even if execution revisits earlier stages. Transient HTTP failures back off independently of execution. A failed job sends its exact reason to `POST /api/agent/report`. Rutter owns release fallback and retry. Local pause, resume, priority changes and cancellation are available until committing.
+* After upload the job waits in `committing`. The sender uses the sealed file inventory, exact uploaded prefix, SHA-256 digests, normalized probe and WebVTT inventory to retry the same commit across restarts. An acknowledgement including a replay completes the job and permits scratch cleanup. HTTP 409 or a terminal ignored response fences the attempt. No remote job writes the simulated library.
+* A lost **claim** response can leave the Worker claimed while a retry returns 409. The Phase 1 API cannot confirm ownership in that case. Reconcile the fenced attempt on the Worker before reissuing it. Inspect delivery progress without exposing the NZB using the following query.
+
+~~~sh
+sqlite3 queue.db 'SELECT id,request_id,attempt,generation,job,phase,reached,sent,retries,due,reason FROM rutter_attempts ORDER BY id DESC LIMIT 20'
+~~~
+
+### Offline Worker
+
+Use two terminals with the same disposable `RUTTER_AGENT_TOKEN` and a fresh lab queue. In the first, serve one assignment from standard input. The simulator listens on 127.0.0.1:8766, logs transitions and keeps state in memory.
+
+~~~sh
+python3 - <<'PY' | stevedor simulate-worker
+import json
+print(json.dumps(dict(attempt_id="lab-1", request_id=1, generation=1,
+    nzb_name="example.nzb", nzb_xml=open("example.nzb", encoding="utf8").read())))
+PY
+~~~
+
+In the second terminal use the test gateway that serves the fixture articles and the local object sink.
+
+~~~sh
+RUTTER_URL=http://127.0.0.1:8766 S3_ENDPOINT= stevedor daemon
+~~~
+
+Use a fresh attempt ID for each new run. For a self-contained test with a scripted TLS gateway, run `go test -v -run TestRutter ./...`. The tests use loopback only and exercise SQLite restart, lost commit acknowledgement, stale claims and reports, outage recovery and codec rejection.
+
+## Backend and queue contract
 
 * dispatch reads one JSON assignment from stdin. BACKEND defaults to nzbget. The legacy adapter needs HTTPS NZBGET_URL, username and password plus name, category and optional parameters (string map), nzbpriority and addtotop. It preserves the 11-parameter Rutter append call and uses attempt_id as DupeKey. A durable legacy claim fences a switch to native. Repeated dispatch returns the previous NZBGet ID or uncertain. Reconcile uncertain results manually against queue and history. Legacy monitoring and publication remain Rutter responsibilities.
 * command directly targets native control. Use it for pause, resume, set_priority, cancel and retry_stage. Include command_id, attempt_id, generation and a strictly increasing revision. Keep IDs unique, 1–80 ASCII letters, digits, hyphens or underscores. Priorities are idle, background, normal, high and immediate. Assignments embed NZB XML (8 MiB maximum, 16 MiB JSON envelope). No remote URL fetch. Only trusted operators should submit commands.

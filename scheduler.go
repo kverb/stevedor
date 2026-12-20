@@ -83,21 +83,32 @@ func (p *pool) take(id int) (*session, error) {
 	p.waiting <- w
 	return <-w.ready, nil
 }
-func pick(running map[int]bool) (job, error) {
+func pick(running map[int]bool, origin string) (job, error) {
 	var j job
 	var skip []string
 	for id := range running {
 		skip = append(skip, fmt.Sprint(id))
 	}
-	q := `SELECT id,generation,attempt,acquisition,nzb FROM jobs WHERE state NOT IN ('complete','cancelled','failed','paused')`
+	q := `SELECT id,generation,attempt,acquisition,nzb,EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id)
+ FROM jobs WHERE state NOT IN ('complete','cancelled','failed','paused','committing')
+ AND NOT EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id AND (origin<>? OR phase<>'active'))`
 	if len(skip) > 0 {
 		q += " AND id NOT IN (" + strings.Join(skip, ",") + ")"
 	}
-	e := db.QueryRow(q+" ORDER BY state='waiting',priority DESC,id LIMIT 1").Scan(&j.id, &j.gen, &j.attempt, &j.acq, &j.nzb)
+	e := db.QueryRow(q+" ORDER BY state='waiting',priority DESC,id LIMIT 1", origin).Scan(&j.id, &j.gen, &j.attempt, &j.acq, &j.nzb, &j.remote)
 	return j, e
 }
 func daemon() {
 	gateway = newPool(connections())
+	var origin string
+	r, err := configuredRutter()
+	check(err)
+	if r != nil {
+		if r.sinkReady {
+			origin = r.origin
+		}
+		go r.run()
+	}
 	maxJobs := number(os.Getenv("ACTIVE_JOBS"))
 	if maxJobs <= 0 || maxJobs > 8 {
 		maxJobs = 3
@@ -113,7 +124,7 @@ func daemon() {
 	}
 	for {
 		for len(running) < int(maxJobs) {
-			j, e := pick(running)
+			j, e := pick(running, origin)
 			if e == sql.ErrNoRows {
 				break
 			}

@@ -15,6 +15,7 @@ import (
 )
 
 type job struct {
+	remote                         bool
 	parityRemaining                *int64 // decoded bytes left for this repair volume, nil for metadata
 	slot                           int
 	id, gen                        int
@@ -45,7 +46,7 @@ func (j job) stage(name string) error {
 	return nil
 }
 func next() error {
-	j, e := pick(nil)
+	j, e := pick(nil, "")
 	if e != nil {
 		return e
 	}
@@ -109,6 +110,9 @@ func (j job) run() error {
 	manifest, e := j.media(ctx, source)
 	if e != nil {
 		return e
+	}
+	if j.remote {
+		return j.stage("committing")
 	}
 	if e = j.stage("publish"); e != nil {
 		return e

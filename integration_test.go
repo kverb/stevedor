@@ -24,6 +24,8 @@ import (
 )
 
 func fixture(t *testing.T) {
+	t.Setenv("RUTTER_URL", "")
+	t.Setenv("RUTTER_AGENT_TOKEN", "")
 	t.Helper()
 	t.Chdir(t.TempDir())
 	if e := open(); e != nil {

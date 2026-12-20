@@ -1,5 +1,5 @@
 [Unit]
-Description=Stevedor acquisition agent (local control simulator)
+Description=Stevedor acquisition agent
 After=network-online.target
 Wants=network-online.target
 
