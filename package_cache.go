@@ -13,13 +13,14 @@ type object struct {
 	Bytes  int64  `json:"bytes"`
 }
 type output struct {
-	Agent       string   `json:"agent_id"`
-	Attempt     string   `json:"attempt_id"`
-	Acquisition string   `json:"acquisition_id"`
-	Generation  int      `json:"generation"`
-	Fingerprint string   `json:"release_fingerprint"`
-	Prefix      string   `json:"prefix"`
-	Files       []object `json:"files"`
+	Streams     streamPlan `json:"streams"`
+	Agent       string     `json:"agent_id"`
+	Attempt     string     `json:"attempt_id"`
+	Acquisition string     `json:"acquisition_id"`
+	Generation  int        `json:"generation"`
+	Fingerprint string     `json:"release_fingerprint"`
+	Prefix      string     `json:"prefix"`
+	Files       []object   `json:"files"`
 }
 
 func (j job) seal(dir string) error {
@@ -27,7 +28,10 @@ func (j job) seal(dir string) error {
 	if e != nil {
 		return processing
 	}
-	var p struct{ Format struct{ Duration string } }
+	var p struct {
+		Format    struct{ Duration string }
+		Selection streamPlan `json:"stream_selection"`
+	}
 	if json.Unmarshal(raw, &p) != nil {
 		return processing
 	}
@@ -39,7 +43,18 @@ func (j job) seal(dir string) error {
 	if e != nil {
 		return e
 	}
-	m := output{Agent: os.Getenv("AGENT_ID"), Attempt: j.attempt, Acquisition: j.acq, Generation: j.gen, Prefix: j.prefix}
+	if len(p.Selection.Kept) != 2 {
+		return processing
+	}
+	var sidecars []string
+	for _, sub := range p.Selection.Sidecars {
+		if sub.Name != sidecarName(sub.Language, sub.Index) {
+			return processing
+		}
+		sidecars = append(sidecars, sub.Name)
+	}
+	names = append(sidecars, names...)
+	m := output{Streams: p.Selection, Agent: os.Getenv("AGENT_ID"), Attempt: j.attempt, Acquisition: j.acq, Generation: j.gen, Prefix: j.prefix}
 	if m.Agent == "" {
 		m.Agent = "local"
 	}

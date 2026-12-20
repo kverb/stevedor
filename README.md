@@ -4,7 +4,7 @@ Linux NZB acquisition daemon and local Rutter control simulator. **Lab only.** S
 
 ## Build and verify
 
-Use Go 1.24.6 or compatible, CA certificates, ffmpeg and ffprobe on PATH. The generated fixture also needs lavfi, libx264 and AAC. Tests bind ephemeral loopback ports. The pipeline test skips when either media executable is missing. Check its PASS line.
+Use Go 1.24.6 or compatible, CA certificates, ffmpeg and ffprobe on PATH. The generated fixtures also need lavfi, libx264, libx265, AAC, AC-3, PNG, ASS, SubRip and WebVTT. Tests bind ephemeral loopback ports. The pipeline test skips when either media executable is missing. Check its PASS line.
 
 ~~~sh
 go test -v ./...
@@ -56,14 +56,20 @@ Use daemon instead of once for continuous processing. Without S3_ENDPOINT, inspe
 echo '{"op":"pause","command_id":"c2","attempt_id":"pick1","revision":2,"generation":1}' | stevedor command
 ~~~
 
-* The simulator accepts optional alternatives in Rutter rank order. Each has attempt_id, indexer, features, nzb and eligible (explicit true required) or rejection. Put decision-time score components, search ID, policy version and quality facts in features. Keep secrets and URLs out of metadata. The first candidate is presumed authorized. On password_required or unsupported_format, try the next eligible distinct payload/parity pair. Fallback admission checks three jobs, four hours and 128 GiB of observed NNTP response bytes. These are admission thresholds, not hard in-flight limits. Ambiguous 430s, damaged data and processing failures require operator review. Use retry_stage for a failed latest attempt.
+* The simulator accepts optional alternatives in Rutter rank order. Each has attempt_id, indexer, features, nzb and eligible (explicit true required) or rejection. Put decision-time score components, search ID, policy version and quality facts in features. Keep secrets and URLs out of metadata. The first candidate is presumed authorized. On password_required, unsupported_format, unsupported_video_codec or unsupported_audio_codec, try the next eligible distinct payload/parity pair. Fallback admission checks three jobs, four hours and 128 GiB of observed NNTP response bytes. These are admission thresholds, not hard in-flight limits. Ambiguous 430s, damaged data and processing failures require operator review. Use retry_stage for a failed latest attempt.
 * history includes untried candidates and a smoothed compatibility estimate per indexer, unused by dispatch. summary counts all acquisition IDs including unresolved cases. First and eventual successes use the first and latest job. Percentiles use completed acquisitions only. Wasted bytes sum failed job response bytes, including NNTP headers after TLS. Provider is unknown. stages uses second-resolution transition times. Repeated attempts within one stage have aggregate counters.
 
 ## Limits and recovery
 
 The daemon schedules up to ACTIVE_JOBS (1–8, default 3), sharing CONNECTIONS TLS sessions (1–32, default 4) at article boundaries. Repair and packaging each serialize. Upload currently shares the packaging slot. Use a dedicated scratch volume. FREE_BYTES sets the floor in bytes. Admission uses declared sizes and repeated free-space checks. Concurrent jobs can overcommit disk. SQLite commits each synced range. Restarts recheck CRCs or reuse a hash-verified package. Completed scratch is removed after local acknowledgement. The daemon sweeps cancelled and completed scratch each minute and failed scratch after seven days. Expired retries can redownload. Metadata and orphaned remote objects remain until operator review.
 
-Supported input is one H.264/AAC Matroska title, direct or a single regular RAR entry. Extra tracks and ambiguous payloads fail explicitly. Stored entries use checksum verification then private loopback Range reads. Compressed entries materialize at a fixed path with a 64 MiB dictionary limit and 128 GiB output cap. Multipart names must identify contiguous partNN.rar volumes from 1. No passwords. PAR2 is limited to one source, 16 MiB cumulative parsed parity, 4 MiB slices, 32,768 source slices and 256 recovery packets. The agent tries index first among parity files after payload acquisition. It verifies slice hashes and whole-file MD5 after repair. Multipart RAR sets do not receive PAR2 repair. Failures never prove provider exhaustion.
+### Supported input
+
+The hls-copy profile accepts a single Matroska title, direct or in one regular RAR entry. It copies the first H.264 video excluding attached pictures, plus the first default AAC track or the first AAC if none is default. Absolute ffprobe indexes drive mapping. Six-second CMAF targeting and the media playlist are unchanged. Missing primaries yield unsupported_video_codec or unsupported_audio_codec. A companion codec_detail event carries the role and observed codecs as JSON in the existing reason field.
+
+SubRip, ASS, mov_text and WebVTT tracks become WebVTT files in the package prefix. Names use sub-&lt;language&gt;-&lt;source index&gt;.vtt or sub-&lt;source index&gt;.vtt for an unknown or unsafe language tag. Sidecars are independent of the HLS playlist. The publication manifest lists streams.kept, streams.sidecars and streams.dropped with source indexes and codecs. Sidecars include language and filename and appear in files with hashes and sizes. Drops include a reason for image subtitles, cover art, additional video or audio and other unused streams. The uploaded package.json retains ffprobe's streams array and includes the same accounting under stream_selection.
+
+Ambiguous payloads still fail explicitly. Stored entries use checksum verification then private loopback Range reads. Compressed entries materialize at a fixed path with a 64 MiB dictionary limit and 128 GiB output cap. Multipart names must identify contiguous partNN.rar volumes from 1. No passwords. PAR2 is limited to one source, 16 MiB cumulative parsed parity, 4 MiB slices, 32,768 source slices and 256 recovery packets. The agent tries index first among parity files after payload acquisition. It verifies slice hashes and whole-file MD5 after repair. Multipart RAR sets do not receive PAR2 repair. Failures never prove provider exhaustion.
 
 ## Staging and rollback
 

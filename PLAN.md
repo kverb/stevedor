@@ -18,3 +18,9 @@ Integration boundary: intake.ts has two append paths after rankCandidatesWithRej
 - [x] Verified cross-volume stored reads and HTTP HEAD, 206, 416. Exercised weighted pool ordering, low disk, overlap and holes. Verified 312 frames, 11 normal and race-enabled tests, go vet, both static Linux builds.
 - [ ] Operational hardening before rollout includes hard disk reservations across jobs, true in-flight budgets, automatic processing backoff, package timeline and codec checks, original asset support, orphan cleanup and production-scale throughput/RSS. Exercise concurrent control and lost acknowledgements against a staging Worker.
 - [ ] M4 retain the current sequential packaging default. Collect representative baseline data before optimizing. Scripts, distributed work and external telemetry exporters remain disabled.
+
+## Processing strategy revision
+
+- [x] Replace the two-stream gate with absolute-index H.264 and default-preferred AAC selection. Preserve the six-second CMAF copy profile. Package text subtitles as WebVTT and record every retained, converted and dropped stream. Codec failures participate in candidate fallback and shadow history.
+- [x] Exercise ASS, dual SubRip with PNG, PNG before video, second AAC default, AC-3 only and HEVC locally. Fixtures resume from verified scratch ranges and inspect the committed library manifest or codec failure and next candidate.
+- [ ] Re-trial Southern Charm and Midnight Diner with fresh acquisition and attempt IDs in the isolated lab. Check publication, playlist playback, one and two sidecars respectively, and cover-art accounting. No live infrastructure changed during local verification.

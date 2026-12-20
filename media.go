@@ -55,11 +55,8 @@ func packageFile(ctx context.Context, src, out string) error {
 		return processing
 	}
 	var probe struct {
-		Streams []struct {
-			Type  string `json:"codec_type"`
-			Codec string `json:"codec_name"`
-		}
-		Format struct{ Duration string }
+		Streams []sourceStream
+		Format  struct{ Duration string }
 	}
 	if json.Unmarshal(raw, &probe) != nil {
 		return processing
@@ -68,26 +65,38 @@ func packageFile(ctx context.Context, src, out string) error {
 	if e != nil || !(duration > 0 && duration <= 86400) {
 		return processing
 	}
-	var a, v bool
-	for _, s := range probe.Streams {
-		if s.Type == "video" && s.Codec == "h264" {
-			v = true
-		}
-		if s.Type == "audio" && s.Codec == "aac" {
-			a = true
-		}
-	}
-	if !a || !v || len(probe.Streams) != 2 {
-		return unsupported
+	plan, e := selectStreams(probe.Streams)
+	if e != nil {
+		return e
 	}
 	if e = os.MkdirAll(out, 0700); e != nil {
 		return e
 	}
-	cmd = tool(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", protocol, "-f", "matroska", "-i", src, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out+"/seg%05d.m4s", "-y", out+"/playlist.m3u8")
+	args := []string{"-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", protocol, "-f", "matroska", "-i", src, "-map", plan.Kept[0].mapping(), "-map", plan.Kept[1].mapping(), "-c", "copy", "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out + "/seg%05d.m4s", "-y", out + "/playlist.m3u8"}
+	// All outputs share the same demux pass, including virtual RAR sources.
+	for _, sub := range plan.Sidecars {
+		args = append(args, "-map", sub.mapping(), "-c:s", "webvtt", "-f", "webvtt", out+"/"+sub.Name)
+	}
+	cmd = tool(ctx, "ffmpeg", args...)
 	if cmd.Run() != nil {
 		return processing
 	}
-	raw = []byte(strings.ReplaceAll(string(raw), src, "source.mkv"))
+	// Keep ffprobe's streams array intact for existing readers.
+	var metadata map[string]json.RawMessage
+	if json.Unmarshal(raw, &metadata) != nil {
+		return processing
+	}
+	var format map[string]json.RawMessage
+	if json.Unmarshal(metadata["format"], &format) != nil {
+		return processing
+	}
+	format["filename"] = json.RawMessage(`"source.mkv"`)
+	metadata["format"], _ = json.Marshal(format)
+	metadata["stream_selection"], _ = json.Marshal(plan)
+	raw, e = json.Marshal(metadata)
+	if e != nil {
+		return processing
+	}
 	if e = os.WriteFile(out+"/package.json", raw, 0600); e != nil {
 		return e
 	}
@@ -233,7 +242,7 @@ func put(ctx context.Context, key, path, digest string, size int64) error {
 		return upload
 	}
 	req.ContentLength = size
-	req.Header.Set("Content-Type", map[string]string{".mp4": "video/mp4", ".m4s": "video/iso.segment", ".json": "application/json", ".m3u8": "application/vnd.apple.mpegurl"}[filepath.Ext(path)])
+	req.Header.Set("Content-Type", map[string]string{".vtt": "text/vtt", ".mp4": "video/mp4", ".m4s": "video/iso.segment", ".json": "application/json", ".m3u8": "application/vnd.apple.mpegurl"}[filepath.Ext(path)])
 	c.sign(req, digest, map[string]string{"x-amz-meta-sha256": digest})
 	resp, e := c.do(req)
 	if e != nil {

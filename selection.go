@@ -41,7 +41,7 @@ func record(tx *sql.Tx, c command) error {
 		// Compatibility-only estimate. Infrastructure and untried rows are censored.
 		_, e := tx.Exec(`INSERT INTO decisions
  SELECT ?,?,?,?,?,?,?,?,?,(1.0+count(*) FILTER(WHERE state='complete'))/(2+count(*))
- FROM history WHERE indexer=? AND (state='complete' OR (state='failed' AND reason IN ('unsupported_format','password_required')))
+ FROM history WHERE indexer=? AND (state='complete' OR (state='failed' AND reason IN ('unsupported_format','password_required','unsupported_video_codec','unsupported_audio_codec')))
  ON CONFLICT(attempt) DO NOTHING`, c.Acquisition, base+i+1, a.Attempt, a.Indexer, string(a.Features), a.Rejection, m.digest, m.parity, a.NZB, a.Indexer)
 		if e != nil {
 			return e
@@ -64,7 +64,16 @@ func (j job) fail(state string, cause error) error {
 		return e
 	}
 	n, _ := r.RowsAffected()
-	if n == 1 && (cause == unsupported || cause == password) {
+	codec, blocked := cause.(*codecFailure)
+	if n == 1 && blocked {
+		// The events schema has no detail column. Keep the terminal reason
+		// machine-readable and persist the observed codecs in a companion event.
+		detail, _ := json.Marshal(map[string]any{"role": codec.role, "codecs": codec.found})
+		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'codec_detail',?)", j.id, string(detail)); e != nil {
+			return e
+		}
+	}
+	if n == 1 && (cause == unsupported || cause == password || blocked) {
 		if _, e = tx.Exec(`UPDATE decisions AS d SET rejection='duplicate_payload'
  WHERE d.acquisition=? AND rejection='' AND NOT EXISTS(SELECT 1 FROM jobs WHERE attempt=d.attempt)
  AND EXISTS(SELECT 1 FROM jobs WHERE acquisition=d.acquisition AND fingerprint=d.fingerprint AND parity=d.parity AND state='failed')`, j.acq); e != nil {
