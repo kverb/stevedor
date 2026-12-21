@@ -114,6 +114,12 @@ func TestPipeline(t *testing.T) {
 		return
 	}
 
+	for _, extra := range []string{"", "sample.mkv", "Movie.TRAILER.mp4"} {
+		t.Run("feature_"+extra, func(t *testing.T) { testPipeline(t, extra) })
+	}
+}
+
+func testPipeline(t *testing.T, extra string) {
 	fixture(t)
 	for _, bin := range []string{"ffmpeg", "ffprobe"} {
 		if _, e := exec.LookPath(bin); e != nil {
@@ -225,6 +231,9 @@ func TestPipeline(t *testing.T) {
 	t.Setenv("NNTP_USER", "demo")
 	t.Setenv("NNTP_PASS", "pass")
 	c := assign()
+	if extra != "" {
+		c.NZB = withExtra(extra, 900)
+	}
 	accept(t, c)
 	t.Setenv("S3_ENDPOINT", cert.URL)
 	t.Setenv("S3_BUCKET", "bucket")
@@ -281,6 +290,15 @@ func TestPipeline(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatal("redownload", calls.Load())
+	}
+	if extra != "" {
+		var count int
+		var name string
+		var size int
+		if e = db.QueryRow(`SELECT count(*),json_extract(reason,'$[0].name'),json_extract(reason,'$[0].bytes')
+			FROM events WHERE job=1 AND kind='ignored_files'`).Scan(&count, &name, &size); e != nil || count != 1 || name != extra || size != 900 {
+			t.Fatalf("ignored_files count=%d name=%q bytes=%d err=%v", count, name, size, e)
+		}
 	}
 	var count, uploaded int
 	if e = db.QueryRow("SELECT count(*) FROM library").Scan(&count); e != nil || count != 1 {
@@ -402,6 +420,31 @@ func TestPool(t *testing.T) {
 		case s = <-order[i].ready:
 		case <-time.After(time.Second):
 			t.Fatal(i)
+		}
+	}
+}
+
+func withExtra(name string, size int) string {
+	extra := fmt.Sprintf(`<file subject="release &quot;%s&quot; yEnc (1/1)"><segments><segment bytes="%d" number="1">extra@host</segment></segments></file>`, name, size)
+	return strings.Replace(nzb, "<nzb>", "<nzb>"+extra, 1)
+}
+
+func TestFeatureSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		size      int
+		ambiguous bool
+	}{
+		{"episode2.mkv", 2000, true}, {"episode2.mkv", 200, true}, {"episode2.mkv", 199, false},
+		{"movie_Extras.mkv", 1500, false}, {"Resampled.mkv", 500, true},
+	} {
+		m, err := parse(withExtra(tc.name, tc.size))
+		if tc.ambiguous {
+			if err == nil || err.Error() != "ambiguous_media" {
+				t.Errorf("%v: %v", tc, err)
+			}
+		} else if err != nil || m.contentBytes != 2000 || len(m.segments) != 2 || len(m.ignored) != 1 || m.ignored[0].Name != tc.name {
+			t.Errorf("%v: %+v %v", tc, m, err)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -79,6 +80,17 @@ func (j job) run() error {
 	if e != nil {
 		return e
 	}
+	if len(m.ignored) > 0 {
+		detail, err := json.Marshal(m.ignored)
+		if err != nil {
+			return err
+		}
+		if _, e = db.Exec(`INSERT INTO events(job,kind,reason)
+			SELECT ?,'ignored_files',? WHERE NOT EXISTS
+			(SELECT 1 FROM events WHERE job=? AND kind='ignored_files')`, j.id, string(detail), j.id); e != nil {
+			return e
+		}
+	}
 	if e = os.MkdirAll(j.dir, 0700); e != nil {
 		return e
 	}
@@ -140,10 +152,7 @@ func (j job) run() error {
 	if _, e = tx.Exec("UPDATE events SET acked=1 WHERE job=?", j.id); e != nil {
 		return e
 	}
-	if e = tx.Commit(); e != nil {
-		return e
-	}
-	return os.RemoveAll(j.dir)
+	return tx.Commit()
 }
 func disk(need int64) error {
 	var stat syscall.Statfs_t

@@ -56,3 +56,4 @@ CREATE VIEW IF NOT EXISTS summary AS
  (SELECT min(playable_seconds) FROM times WHERE idx*2>=total) p50_seconds,
  (SELECT min(playable_seconds) FROM times WHERE idx*20>=19*total) p95_seconds
  FROM report;
+CREATE INDEX IF NOT EXISTS job_events ON events(job,kind,seq);

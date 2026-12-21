@@ -124,9 +124,16 @@ func daemon() {
 	defer tick.Stop()
 	cleaner := time.NewTicker(time.Minute)
 	defer cleaner.Stop()
-	if e := cleanup(running); e != nil {
+	prune := func() {
+		if e := cleanup(running); e != nil {
+			log.Print(e)
+		}
+	}
+	var lastEvent int64
+	if e := db.QueryRow("SELECT coalesce(max(seq),0) FROM events").Scan(&lastEvent); e != nil {
 		log.Print(e)
 	}
+	prune()
 	for {
 		for len(running) < int(maxJobs) {
 			j, e := pick(running, origin)
@@ -149,53 +156,23 @@ func daemon() {
 		select {
 		case id := <-done:
 			delete(running, id)
-		case <-tick.C:
-		case <-cleaner.C:
-			if e := cleanup(running); e != nil {
+			var terminal bool
+			if e := db.QueryRow("SELECT state IN ('complete','failed','cancelled') FROM jobs WHERE id=?", id).Scan(&terminal); e != nil {
 				log.Print(e)
+			} else if terminal {
+				prune()
 			}
+		case <-tick.C:
+			// Remote commits and CLI cancellations can finish outside a worker.
+			var terminal bool
+			if e := db.QueryRow(`SELECT coalesce(max(seq),?), coalesce(max(kind IN ('complete','failed','cancelled')),0)
+				FROM events WHERE seq>?`, lastEvent, lastEvent).Scan(&lastEvent, &terminal); e != nil {
+				log.Print(e)
+			} else if terminal {
+				prune()
+			}
+		case <-cleaner.C:
+			prune()
 		}
 	}
-}
-
-// Only the scheduler can start a job. It skips running IDs and holds the
-// writer lock while retiring a directory, fencing a concurrent retry.
-func cleanup(running map[int]bool) error {
-	entries, e := os.ReadDir("scratch")
-	if os.IsNotExist(e) {
-		return nil
-	}
-	if e != nil {
-		return e
-	}
-	for _, entry := range entries {
-		id := int(number(entry.Name()))
-		if id <= 0 || fmt.Sprint(id) != entry.Name() || !entry.IsDir() || running[id] {
-			continue
-		}
-		if e = retire(id); e != nil {
-			return e
-		}
-	}
-	return nil
-}
-func retire(id int) error {
-	tx, e := db.Begin()
-	if e != nil {
-		return e
-	}
-	defer tx.Rollback()
-	var state string
-	e = tx.QueryRow(`SELECT state FROM jobs WHERE id=? AND (state IN ('cancelled','complete') OR
- (state='failed' AND (SELECT max(utc) FROM events WHERE job=jobs.id)<unixepoch()-604800))`, id).Scan(&state)
-	if e == sql.ErrNoRows {
-		return nil
-	}
-	if e != nil {
-		return e
-	}
-	if e = os.RemoveAll(fmt.Sprintf("scratch/%d", id)); e != nil {
-		return e
-	}
-	return tx.Commit()
 }

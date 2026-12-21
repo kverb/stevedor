@@ -254,7 +254,11 @@ func main() {
 			go serve(t)
 		}
 		if os.Args[1] == "once" {
-			check(next())
+			err := next()
+			if e := cleanup(nil); e != nil {
+				log.Print(e)
+			}
+			check(err)
 			return
 		}
 		daemon()

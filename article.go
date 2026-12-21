@@ -26,7 +26,14 @@ type segment struct {
 	Bytes  int    `xml:"bytes,attr"`
 	ID     string `xml:",chardata"`
 }
+type mediaFile struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+	parts []segment
+}
+
 type manifest struct {
+	ignored        []mediaFile
 	contentBytes   int64
 	parityIndexes  int
 	segments       []segment
@@ -54,6 +61,44 @@ func fingerprint(ids []string) string {
 
 var volumePattern = regexp.MustCompile(`(?i)\.part([0-9]{1,5})\.rar\b`)
 
+var subordinate = regexp.MustCompile(`(?i)(^|[^a-z0-9])(samples?|trailers?|extras?)([^a-z0-9]|$)`)
+
+func mediaName(subject string) string {
+	// NZB subjects commonly quote the filename between release and yEnc metadata.
+	if _, rest, ok := strings.Cut(subject, `"`); ok {
+		if name, _, ok := strings.Cut(rest, `"`); ok && name != "" {
+			return name
+		}
+	}
+	name, _, _ := strings.Cut(subject, " yEnc")
+	return strings.TrimSpace(name)
+}
+
+func (m *manifest) selectFeature(files []mediaFile) error {
+	// Prefer an unmarked file, even if a trailer happens to be larger.
+	best := 0
+	marked := subordinate.MatchString(files[0].Name)
+	for i, file := range files[1:] {
+		isExtra := subordinate.MatchString(file.Name)
+		if (marked && !isExtra) || (marked == isExtra && file.Bytes > files[best].Bytes) {
+			best, marked = i+1, isExtra
+		}
+	}
+	feature := files[best]
+	for i, file := range files {
+		if i == best {
+			continue
+		}
+		if file.Bytes*10 >= feature.Bytes && !subordinate.MatchString(file.Name) {
+			return errors.New("ambiguous_media")
+		}
+		file.parts = nil
+		m.ignored = append(m.ignored, file)
+	}
+	m.segments, m.contentBytes = feature.parts, feature.Bytes
+	return nil
+}
+
 func parse(s string) (m manifest, e error) {
 	if len(s) > 8<<20 {
 		return m, invalid
@@ -69,9 +114,11 @@ func parse(s string) (m manifest, e error) {
 		return m, invalid
 	}
 	var payload, parity []string
+	var files []mediaFile
 	vols := map[int][]segment{}
 	for _, file := range doc.Files {
 		par := strings.Contains(strings.ToLower(file.Subject), ".par2")
+		var size int64
 		seen := map[int]bool{}
 		if len(file.Parts) == 0 {
 			return m, invalid
@@ -92,7 +139,7 @@ func parse(s string) (m manifest, e error) {
 				parity = append(parity, id)
 			} else {
 				payload = append(payload, id)
-				m.contentBytes += int64(p.Bytes)
+				size += int64(p.Bytes)
 			}
 		}
 		if par {
@@ -106,23 +153,21 @@ func parse(s string) (m manifest, e error) {
 				m.pars = append([][]segment{file.Parts}, m.pars...)
 			}
 		} else if match := volumePattern.FindStringSubmatch(file.Subject); match != nil {
+			m.contentBytes += size
 			n := int(number(match[1]))
 			if n < 1 || n > 1000 || vols[n] != nil {
 				return m, invalid
 			}
 			vols[n] = file.Parts
 		} else {
-			if len(m.segments) > 0 {
-				return m, errors.New("ambiguous_media")
-			}
-			m.segments = file.Parts
+			files = append(files, mediaFile{mediaName(file.Subject), size, file.Parts})
 		}
 	}
 	if len(payload) == 0 || len(payload) > 100000 {
 		return m, invalid
 	}
 	if len(vols) > 0 {
-		if m.segments != nil {
+		if len(files) != 0 {
 			return m, unsupported
 		}
 		for i := 1; i <= len(vols); i++ {
@@ -131,6 +176,8 @@ func parse(s string) (m manifest, e error) {
 			}
 			m.volumes = append(m.volumes, vols[i])
 		}
+	} else if e = m.selectFeature(files); e != nil {
+		return m, e
 	}
 	m.digest = fingerprint(payload)
 	m.parity = fingerprint(parity)
