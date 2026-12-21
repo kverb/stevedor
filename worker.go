@@ -15,6 +15,7 @@ import (
 )
 
 type job struct {
+	incomplete                     []*downloadFailure // rebuilt from validated checkpoints on each acquisition
 	progress                       *attemptProgress
 	contentBytes                   int64
 	decoded                        *int64

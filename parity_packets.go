@@ -14,9 +14,12 @@ import (
 // checksum-verified packet boundaries in a read-only mapping. Keep only this
 // set's metadata and views of its distinct recovery slices for RepairWith.
 type paritySet struct {
-	set      *par2.Set
-	detail   parityFailure
-	mappings [][]byte
+	set         *par2.Set
+	detail      parityFailure
+	mappings    [][]byte
+	volumes     int
+	sawMetadata bool
+	holes       []*downloadFailure
 }
 
 func (p *paritySet) close() {
@@ -56,7 +59,9 @@ func (p *paritySet) load(path string) error {
 			syscall.Munmap(data)
 		}
 	}()
-	var main, desc, ifsc []byte
+	var main []byte
+	type packets struct{ desc, ifsc []byte }
+	var files map[[16]byte]*packets
 	var setID [16]byte
 	if p.set != nil {
 		setID = p.set.SetID
@@ -76,8 +81,16 @@ func (p *paritySet) load(path string) error {
 		}
 		p.detail.SliceSize = binary.LittleEndian.Uint64(main)
 		p.detail.Files = int(binary.LittleEndian.Uint32(main[8:]))
-		if p.detail.Files != 1 || len(main) < 28 {
+		if p.detail.Files < 1 || p.detail.Files > max(1, p.volumes) || len(main) < 12+16*p.detail.Files {
 			return p.reject("file_count")
+		}
+		files = make(map[[16]byte]*packets)
+		for i := range p.detail.Files {
+			id := [16]byte(main[12+i*16:])
+			if files[id] != nil {
+				return p.reject("file_count")
+			}
+			files[id] = &packets{}
 		}
 		p.set = &par2.Set{SetID: setID, SliceSize: p.detail.SliceSize, Recovery: map[uint32][]byte{}}
 	}
@@ -88,13 +101,13 @@ func (p *paritySet) load(path string) error {
 		b := pkt.Body
 		switch pkt.Type {
 		case par2.TypeFileDesc, par2.TypeIFSC:
-			if main == nil || len(b) < 16 || !bytes.Equal(main[12:28], b[:16]) {
+			if len(b) < 16 || files[[16]byte(b)] == nil {
 				continue
 			}
 			if pkt.Type == par2.TypeFileDesc {
-				desc = b
+				files[[16]byte(b)].desc = b
 			} else {
-				ifsc = b
+				files[[16]byte(b)].ifsc = b
 			}
 		case par2.TypeRecovery:
 			if len(b) < 4 {
@@ -116,21 +129,49 @@ func (p *paritySet) load(path string) error {
 	if main == nil {
 		return nil
 	}
-	if len(desc) < 56 || len(ifsc) < 16 {
-		p.set = nil
-		p.detail.Packets = 0
-		return insufficient
+	// The solver indexes slices in Main order, independent of NZB
+	// order and the order in which metadata packets arrived.
+	names := map[string]bool{}
+	for i := range p.detail.Files {
+		f := files[[16]byte(main[12+i*16:])]
+		desc, ifsc := f.desc, f.ifsc
+		if len(desc) < 56 || len(ifsc) < 16 {
+			p.set = nil
+			p.detail.Packets = 0
+			p.detail.Slices = 0
+			p.detail.FileSize = 0
+			return insufficient
+		}
+		name := "source"
+		if p.volumes > 0 {
+			match := volumePattern.FindSubmatch(desc[56:])
+			if match == nil {
+				return p.reject("file_name")
+			}
+			n := int(number(string(match[1])))
+			name = volumeName("source", n)
+			if n < 1 || n > p.volumes || names[name] {
+				return p.reject("file_name")
+			}
+		}
+		names[name] = true
+		p.detail.Slices += (len(ifsc) - 16) / 20
+		size := binary.LittleEndian.Uint64(desc[48:])
+		p.detail.FileSize += size
+		if (len(ifsc)-16)%20 != 0 || p.detail.Slices > maxSourceSlices {
+			return p.reject("slice_count")
+		}
+		d := &par2.FileDesc{ID: [16]byte(desc), MD5: [16]byte(desc[16:]), MD516k: [16]byte(desc[32:]), Size: size, Name: name}
+		for b := ifsc[16:]; len(b) > 0; b = b[20:] {
+			d.Slices = append(d.Slices, par2.SliceHash{MD5: [16]byte(b), CRC32: binary.LittleEndian.Uint32(b[16:])})
+		}
+		p.set.Files = append(p.set.Files, d)
 	}
-	p.detail.Slices = (len(ifsc) - 16) / 20
-	p.detail.FileSize = binary.LittleEndian.Uint64(desc[48:])
-	if (len(ifsc)-16)%20 != 0 || p.detail.Slices > maxSourceSlices {
-		return p.reject("slice_count")
+	for _, h := range p.holes {
+		if !names[h.detail.File] {
+			return h
+		}
 	}
-	d := &par2.FileDesc{ID: [16]byte(desc), MD5: [16]byte(desc[16:]), MD516k: [16]byte(desc[32:]), Size: p.detail.FileSize, Name: "source"}
-	for b := ifsc[16:]; len(b) > 0; b = b[20:] {
-		d.Slices = append(d.Slices, par2.SliceHash{MD5: [16]byte(b), CRC32: binary.LittleEndian.Uint32(b[16:])})
-	}
-	p.set.Files = []*par2.FileDesc{d}
 	return nil
 }
 

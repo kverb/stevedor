@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/md5"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -63,10 +64,18 @@ func (m manifest) parityOrder() []int {
 }
 
 func (j job) recover(m manifest) error {
+	holes := j.incomplete
 	if e := j.stage("par2_verify"); e != nil {
 		return e
 	}
-	return verifyAndRecover(j.dir, m, func(i int, remaining *int64) (string, int64, error) {
+	for _, h := range holes {
+		b, _ := json.Marshal(map[string]any{"file": h.detail.File, "segments_missing": h.detail.Missing, "integrity_failures": h.detail.Corrupt})
+		if _, e := db.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'download_incomplete',?)", j.id, string(b)); e != nil {
+			return e
+		}
+	}
+	p := paritySet{volumes: len(m.volumes), holes: holes}
+	e := p.verifyAndRecover(j.dir, m, func(i int, remaining *int64) (string, int64, error) {
 		j.slot = 1024 + i
 		j.parityRemaining = remaining
 		path := fmt.Sprintf("%s/%d.par2", j.dir, i)
@@ -82,12 +91,40 @@ func (j job) recover(m manifest) error {
 		}
 		return path, st.Size(), e
 	})
+	if len(holes) == 0 {
+		return e
+	}
+	if e != nil {
+		if failure, ok := e.(*parityFailure); ok {
+			switch failure.Limit {
+			case "recovery_packets_insufficient", "repair_failed", "fetched_for_repair":
+				return holes[0]
+			case "metadata":
+				if !p.sawMetadata {
+					return holes[0]
+				}
+			}
+		}
+		if e == corrupt {
+			return holes[0]
+		}
+		return e
+	}
+	for _, h := range holes {
+		if _, e = db.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'par2_repaired',?)", j.id, h.detail.File); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 type fetchParity func(slot int, remaining *int64) (path string, size int64, err error)
 
 func verifyAndRecover(dir string, m manifest, fetch fetchParity) error {
-	var p paritySet
+	return new(paritySet).verifyAndRecover(dir, m, fetch)
+}
+
+func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) error {
 	defer p.close()
 	d := &p.detail
 	var needed int
@@ -124,6 +161,7 @@ func verifyAndRecover(dir string, m manifest, fetch fetchParity) error {
 		if e != nil {
 			return e
 		}
+		p.sawMetadata = true
 		if e = p.load(path); e == insufficient {
 			continue
 		} else if e != nil {
@@ -149,20 +187,26 @@ func verifyAndRecover(dir string, m manifest, fetch fetchParity) error {
 // solver slot. A partial final slice still needs one full recovery packet.
 func (p *paritySet) inspect(dir string) (int, error) {
 	s := p.set
-	if len(s.Files) != 1 {
+	if len(s.Files) < 1 || len(s.Files) > max(1, p.volumes) {
 		return 0, p.reject("file_count")
 	}
-	d := s.Files[0]
 	if s.SliceSize == 0 || s.SliceSize%4 != 0 {
 		return 0, p.reject("slice_alignment")
 	}
-	if d.Size == 0 || d.Size > 256<<30 {
-		return 0, p.reject("file_size")
+	var total int64
+	for _, d := range s.Files {
+		if p.volumes == 0 {
+			d.Name = "source"
+		}
+		if d.Size == 0 || d.Size > 256<<30 {
+			return 0, p.reject("file_size")
+		}
+		total += int64(d.Size)
+		if len(d.Slices) > maxSourceSlices || uint64(len(d.Slices)) != 1+(d.Size-1)/s.SliceSize {
+			return 0, p.reject("slice_count")
+		}
 	}
-	p.detail.Budget = min(int64(d.Size), maxParityBytes)
-	if len(d.Slices) > maxSourceSlices || uint64(len(d.Slices)) != 1+(d.Size-1)/s.SliceSize {
-		return 0, p.reject("slice_count")
-	}
+	p.detail.Budget = min(total, maxParityBytes)
 	if len(s.Recovery) > maxRecoveryPackets {
 		return 0, p.reject("recovery_packets")
 	}
@@ -171,8 +215,26 @@ func (p *paritySet) inspect(dir string) (int, error) {
 			return 0, p.reject("recovery_packet")
 		}
 	}
-	d.Name = "source"
-	ok, e := matchesSource(dir, d)
+	for _, h := range p.holes {
+		for _, d := range s.Files {
+			if h.detail.File != d.Name {
+				continue
+			}
+			path := dir + "/" + d.Name
+			st, e := os.Stat(path)
+			if e != nil {
+				return 0, e
+			}
+			if st.Size() == 0 {
+				if e = os.Truncate(path, int64(d.Size)); e != nil {
+					return 0, e
+				}
+			} else if uint64(st.Size()) != d.Size {
+				return 0, p.reject("source_length")
+			}
+		}
+	}
+	ok, e := p.matchesAll(dir)
 	if e != nil || ok {
 		return 0, e
 	}
@@ -185,10 +247,15 @@ func (p *paritySet) inspect(dir string) (int, error) {
 	if e != nil {
 		return 0, e
 	}
-	if status[0].OK {
+	count := 0
+	allOK := true
+	for _, st := range status {
+		count += len(st.Damaged)
+		allOK = allOK && st.OK
+	}
+	if allOK {
 		return 0, corrupt
 	}
-	count := len(status[0].Damaged)
 	p.detail.Damaged = int64(count) * int64(s.SliceSize)
 	if count == 0 {
 		return 0, p.reject("source_length")
@@ -200,8 +267,7 @@ func (p *paritySet) restore(dir string) error {
 	repairSlot.Lock()
 	defer repairSlot.Unlock()
 	s := p.set
-	d := s.Files[0]
-	if e := disk(int64(d.Size)); e != nil {
+	if e := disk(int64(p.detail.FileSize)); e != nil {
 		return e
 	}
 	opts := par2.Options{NoScan: true}
@@ -209,10 +275,15 @@ func (p *paritySet) restore(dir string) error {
 		return p.reject("repair_failed")
 	}
 	status, e := s.VerifyWith(dir, opts)
-	if e != nil || !status[0].OK {
+	if e != nil {
 		return corrupt
 	}
-	ok, e := matchesSource(dir, d)
+	for _, st := range status {
+		if !st.OK {
+			return corrupt
+		}
+	}
+	ok, e := p.matchesAll(dir)
 	if e != nil {
 		return e
 	}
@@ -222,8 +293,17 @@ func (p *paritySet) restore(dir string) error {
 	return nil
 }
 
+func (p *paritySet) matchesAll(dir string) (bool, error) {
+	for _, d := range p.set.Files {
+		if ok, e := matchesSource(dir, d); e != nil || !ok {
+			return false, e
+		}
+	}
+	return true, nil
+}
+
 func matchesSource(dir string, d *par2.FileDesc) (bool, error) {
-	f, e := os.Open(dir + "/source")
+	f, e := os.Open(dir + "/" + d.Name)
 	if os.IsNotExist(e) {
 		return false, nil
 	}

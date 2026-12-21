@@ -8,8 +8,8 @@ One client takes a release from the first article to the final playlist. SQLite 
 
 ## From NZB to HLS
 
-- **Download** over verified TLS, decode yEnc and check CRCs and byte coverage. Missing payload articles stop the download before PAR2.
-- **Verify and repair** a single source against PAR2 metadata. Stevedor fetches extra recovery volumes only as needed, smallest first.
+- **Download** over verified TLS, decode yEnc and check CRCs and byte coverage. Missing or corrupt articles leave zero-filled gaps for PAR2 to repair.
+- **Verify and repair** a single source or damaged split RAR volumes against PAR2 metadata. Every incomplete file must match its whole-file PAR2 digest before extraction or packaging. Stevedor fetches extra recovery volumes only as needed, smallest first.
 - **Extract** a single MKV from an unencrypted RAR archive, including supported multipart sets, or process a directly posted MKV.
 - **Package** one video track (H.264, HEVC or AV1) and one audio track (AAC, AC-3, E-AC-3, DTS or TrueHD) by stream copy. CMAF HLS segments target six seconds. SubRip, ASS, mov_text and WebVTT subtitles become WebVTT sidecars.
 - **Check and seal** the package. Stevedor probes the finished playlist with ffprobe, checks both codecs and the video sample tag, then uploads the package and verifies object sizes and SHA-256 metadata.

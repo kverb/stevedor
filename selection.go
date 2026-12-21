@@ -64,7 +64,7 @@ func (j job) fail(state string, cause error) error {
 		return e
 	}
 	n, _ := r.RowsAffected()
-	if download, ok := cause.(*downloadFailure); ok && n == 1 {
+	if download, ok := cause.(*downloadFailure); ok && !download.reported && n == 1 {
 		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'download_detail',?)", j.id, download.detail.json()); e != nil {
 			return e
 		}

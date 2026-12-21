@@ -26,16 +26,27 @@ func (j job) acquire(m manifest) (string, error) {
 	var decoded int64
 	j.decoded = &decoded
 	src := j.dir + "/source"
-	if len(m.volumes) > 0 {
-		for i, parts := range m.volumes {
+	for i := range max(1, len(m.volumes)) {
+		path := src
+		if j.volumes > 0 {
 			j.slot = i + 1
-			if e := j.fetchFile(manifest{segments: parts}, fmt.Sprintf("%s.part%03d.rar", src, i+1)); e != nil {
-				return "", e
-			}
+			m.segments = m.volumes[i]
+			path = volumeName(src, j.slot)
 		}
-		src += ".part001.rar"
-	} else if e := j.fetchFile(m, src); e != nil {
-		return "", e
+		if e := j.fetchFile(m, path); e != nil {
+			return "", e
+		}
+	}
+	// Complete RAR sets retain their inline verification path. All
+	// protected volumes must be present before solving a damaged set.
+	if len(j.incomplete) > 0 || j.volumes == 0 && len(m.pars) > 0 {
+		j.progress.update(verifying, 1, 2)
+		if e := j.recover(m); e != nil {
+			return "", e
+		}
+	}
+	if j.volumes > 0 {
+		src = volumeName(src, 1)
 	}
 	f, e := os.Open(src)
 	if e != nil {
@@ -71,7 +82,7 @@ func (j job) acquire(m manifest) (string, error) {
 	j.progress.update(verifying, 1, 1)
 	return src, nil
 }
-func (j job) fetchFile(m manifest, src string) error {
+func (j *job) fetchFile(m manifest, src string) error {
 	f, e := os.OpenFile(src, os.O_RDWR|os.O_CREATE, 0600)
 	if e != nil {
 		return e
@@ -87,12 +98,13 @@ func (j job) fetchFile(m manifest, src string) error {
 	if j.volumes > 0 {
 		j.progress.update(verifying, int64(j.slot), int64(j.volumes+1))
 	}
-	if len(m.pars) == 0 {
-		return nil
-	}
-	j.progress.update(verifying, 1, 2)
-	return j.recover(m)
+	return nil
 }
+
+func volumeName(base string, n int) string {
+	return fmt.Sprintf("%s.part%03d.rar", base, n)
+}
+
 func extract(src, dst string, expected int) (string, error) {
 	r, e := rar.OpenReader(src, rar.MaxDictionarySize(64<<20))
 	if errors.Is(e, rar.ErrArchiveEncrypted) {
