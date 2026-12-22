@@ -33,6 +33,7 @@ type mediaFile struct {
 }
 
 type manifest struct {
+	legacyStem     string
 	ignored        []mediaFile
 	contentBytes   int64
 	parityIndexes  int
@@ -60,6 +61,22 @@ func fingerprint(ids []string) string {
 }
 
 var volumePattern = regexp.MustCompile(`(?i)\.part([0-9]{1,5})\.rar\b`)
+
+// Classic RAR sets start with .rar, then .r00 ... .r99, .s00, etc.
+// A lone .rar stays on the single-file path.
+var classicPattern = regexp.MustCompile(`(?i)^(.+)\.(rar|[r-z][0-9]{2})$`)
+
+func classicVolume(name string) (string, int) {
+	match := classicPattern.FindStringSubmatch(name)
+	if match == nil {
+		return "", 0
+	}
+	ext := strings.ToLower(match[2])
+	if ext == "rar" {
+		return match[1], 1
+	}
+	return match[1], 2 + int(ext[0]-'r')*100 + int(number(ext[1:]))
+}
 
 var subordinate = regexp.MustCompile(`(?i)(^|[^a-z0-9])(samples?|trailers?|extras?)([^a-z0-9]|$)`)
 
@@ -160,15 +177,38 @@ func parse(s string) (m manifest, e error) {
 			}
 			vols[n] = file.Parts
 		} else {
-			files = append(files, mediaFile{mediaName(file.Subject), size, file.Parts})
+			name := mediaName(file.Subject)
+			if stem, n := classicVolume(name); n > 1 {
+				if m.legacyStem != "" && !strings.EqualFold(m.legacyStem, stem) {
+					return m, unsupported
+				}
+				m.legacyStem = stem
+			}
+			files = append(files, mediaFile{name, size, file.Parts})
 		}
 	}
 	if len(payload) == 0 || len(payload) > 100000 {
 		return m, invalid
 	}
-	if len(vols) > 0 {
-		if len(files) != 0 {
+	if len(vols) > 0 || m.legacyStem != "" {
+		if len(vols) > 0 && m.legacyStem != "" {
 			return m, unsupported
+		}
+		for _, f := range files {
+			if stem, n := classicVolume(f.Name); n != 0 && strings.EqualFold(stem, m.legacyStem) {
+				if vols[n] != nil {
+					return m, invalid
+				}
+				vols[n] = f.parts
+				m.contentBytes += f.Bytes
+				continue
+			}
+			name := strings.ToLower(f.Name)
+			if !strings.HasSuffix(name, ".nfo") && !strings.HasSuffix(name, ".sfv") {
+				return m, unsupported
+			}
+			f.parts = nil
+			m.ignored = append(m.ignored, f)
 		}
 		for i := 1; i <= len(vols); i++ {
 			if vols[i] == nil {

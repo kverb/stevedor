@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -147,12 +151,24 @@ func TestArticleHoles(t *testing.T) {
 }
 
 func TestSplitRARHole(t *testing.T) {
+	t.Run("part", func(t *testing.T) { splitRARHole(t, []string{"movie.part01.rar", "movie.part02.rar"}, false) })
+	t.Run("classic", func(t *testing.T) { splitRARHole(t, []string{"movie.rar", "movie.r00"}, true) })
+}
+
+func splitRARHole(t *testing.T, paths []string, classic bool) {
 	fixture(t)
 	if e := os.MkdirAll("scratch/1", 0700); e != nil {
 		t.Fatal(e)
 	}
-	paths := []string{"movie.part01.rar", "movie.part02.rar"}
+
 	data := [][]byte{archive("a.mkv", []byte(splitMedia[:5]), 2), archive("a.mkv", []byte(splitMedia[5:]), 1)}
+	if classic {
+		for _, b := range data {
+			// Clear RAR4's new-numbering flag and update the archive header CRC.
+			b[10] &^= 0x10
+			binary.LittleEndian.PutUint16(b[7:], uint16(crc32.ChecksumIEEE(b[9:20])))
+		}
+	}
 	c := assign()
 	c.NZB = "<nzb>"
 	for i, path := range paths {
@@ -188,6 +204,20 @@ func TestSplitRARHole(t *testing.T) {
 	src, e := (job{id: 1, dir: "scratch/1"}).acquire(m)
 	if e != nil {
 		t.Fatal(e)
+	}
+	url, _, stop, err := virtual(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	streamed, err := io.ReadAll(resp.Body)
+	if err != nil || string(streamed) != splitMedia {
+		t.Fatalf("virtual read: %q, %v", streamed, err)
 	}
 	if _, e = extract(src, "out", 2); e != nil {
 		t.Fatal(e)

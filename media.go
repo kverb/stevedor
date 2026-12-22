@@ -198,8 +198,7 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		tmp := j.dir + "/building"
 		e = j.packageFile(ctx, src, tmp)
 		if e == unsupported && strings.HasSuffix(src, ".rar") {
-			count, _ := filepath.Glob(j.dir + "/source.part*.rar")
-			path, err := extract(src, j.dir+"/media", len(count))
+			path, err := extract(src, j.dir+"/media", max(1, j.volumes))
 			if err != nil {
 				return "", err
 			}

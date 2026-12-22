@@ -31,7 +31,7 @@ func (j job) acquire(m manifest) (string, error) {
 		if j.volumes > 0 {
 			j.slot = i + 1
 			m.segments = m.volumes[i]
-			path = volumeName(src, j.slot)
+			path = volumeName(src, j.slot, m.legacyStem != "")
 		}
 		if e := j.fetchFile(m, path); e != nil {
 			return "", e
@@ -46,7 +46,7 @@ func (j job) acquire(m manifest) (string, error) {
 		}
 	}
 	if j.volumes > 0 {
-		src = volumeName(src, 1)
+		src = volumeName(src, 1, m.legacyStem != "")
 	}
 	f, e := os.Open(src)
 	if e != nil {
@@ -101,7 +101,13 @@ func (j *job) fetchFile(m manifest, src string) error {
 	return nil
 }
 
-func volumeName(base string, n int) string {
+func volumeName(base string, n int, classic bool) string {
+	if classic {
+		if n == 1 {
+			return base + ".rar"
+		}
+		return fmt.Sprintf("%s.%c%02d", base, 'r'+(n-2)/100, (n-2)%100)
+	}
 	return fmt.Sprintf("%s.part%03d.rar", base, n)
 }
 

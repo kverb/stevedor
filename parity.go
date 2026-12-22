@@ -74,7 +74,7 @@ func (j job) recover(m manifest) error {
 			return e
 		}
 	}
-	p := paritySet{volumes: len(m.volumes), holes: holes}
+	p := paritySet{legacyStem: m.legacyStem, volumes: len(m.volumes), holes: holes}
 	e := p.verifyAndRecover(j.dir, m, func(i int, remaining *int64) (string, int64, error) {
 		j.slot = 1024 + i
 		j.parityRemaining = remaining

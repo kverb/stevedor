@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"os"
+	"strings"
 	"syscall"
 
 	"github.com/joamag/parchive-go/par2"
@@ -14,6 +15,7 @@ import (
 // checksum-verified packet boundaries in a read-only mapping. Keep only this
 // set's metadata and views of its distinct recovery slices for RepairWith.
 type paritySet struct {
+	legacyStem  string
 	set         *par2.Set
 	detail      parityFailure
 	mappings    [][]byte
@@ -144,12 +146,21 @@ func (p *paritySet) load(path string) error {
 		}
 		name := "source"
 		if p.volumes > 0 {
-			match := volumePattern.FindSubmatch(desc[56:])
-			if match == nil {
-				return p.reject("file_name")
+			var n int
+			if p.legacyStem != "" {
+				stem, index := classicVolume(string(bytes.TrimRight(desc[56:], "\x00")))
+				if !strings.EqualFold(stem, p.legacyStem) {
+					return p.reject("file_name")
+				}
+				n = index
+			} else {
+				match := volumePattern.FindSubmatch(desc[56:])
+				if match == nil {
+					return p.reject("file_name")
+				}
+				n = int(number(string(match[1])))
 			}
-			n := int(number(string(match[1])))
-			name = volumeName("source", n)
+			name = volumeName("source", n, p.legacyStem != "")
 			if n < 1 || n > p.volumes || names[name] {
 				return p.reject("file_name")
 			}

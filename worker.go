@@ -100,6 +100,7 @@ func (j job) run() error {
 	}
 	var source string
 	if !cached {
+		j.volumes = len(m.volumes)
 		source, e = j.acquire(m)
 		if e != nil {
 			return e
