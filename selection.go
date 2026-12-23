@@ -64,6 +64,12 @@ func (j job) fail(state string, cause error) error {
 		return e
 	}
 	n, _ := r.RowsAffected()
+	var detail *failureDetail
+	if n == 1 && errors.As(cause, &detail) {
+		if e = detail.record(tx, j.id); e != nil {
+			return e
+		}
+	}
 	if download, ok := cause.(*downloadFailure); ok && !download.reported && n == 1 {
 		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'download_detail',?)", j.id, download.detail.json()); e != nil {
 			return e
@@ -82,13 +88,6 @@ func (j job) fail(state string, cause error) error {
 	if n == 1 && outside {
 		detail, _ := json.Marshal(parity)
 		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'par2_detail',?)", j.id, string(detail)); e != nil {
-			return e
-		}
-	}
-	var uf *uploadFailure
-	if n == 1 && errors.As(cause, &uf) {
-		detail, _ := json.Marshal(uf.detail)
-		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'upload_detail',?)", j.id, string(detail)); e != nil {
 			return e
 		}
 	}

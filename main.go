@@ -81,6 +81,19 @@ func enqueue(c command, remoteID int64) (string, error) {
 		}
 		m, e := parse(c.NZB)
 		if e != nil {
+			// Parse rejections precede job creation. Correlate by attempt instead.
+			if detail, ok := e.(*failureDetail); ok {
+				detail.Attempt, detail.Generation, detail.RemoteID = c.Attempt, c.Generation, remoteID
+				if err := detail.record(tx, nil); err != nil {
+					return "", err
+				}
+				if remoteID == 0 {
+					if err := tx.Commit(); err != nil {
+						return "", err
+					}
+					return "", e
+				}
+			}
 			if remoteID != 0 {
 				if _, err := tx.Exec("UPDATE rutter_attempts SET phase='failure',reason=?,nzb=NULL WHERE id=?", e.Error(), remoteID); err != nil {
 					return "", err
@@ -244,7 +257,7 @@ func main() {
 	case "snapshot":
 		check(query(os.Stdout, "SELECT * FROM snapshot"))
 	case "events":
-		check(query(os.Stdout, "SELECT 1 v,events.*,attempt,generation,acquisition,fingerprint FROM events JOIN jobs ON jobs.id=job ORDER BY seq"))
+		check(query(os.Stdout, "SELECT 1 v,events.*,attempt,generation,acquisition,fingerprint FROM events LEFT JOIN jobs ON jobs.id=job ORDER BY seq"))
 	case "daemon", "once":
 		lock, e := os.OpenFile("agent.lock", os.O_CREATE|os.O_RDWR, 0600)
 		check(e)

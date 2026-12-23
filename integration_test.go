@@ -158,6 +158,7 @@ func testPipeline(t *testing.T, extra string) {
 					return
 				}
 				w.WriteHeader(503)
+				io.WriteString(w, `<Error><Code>SlowDown</Code><Message>retry later</Message><Request>Authorization: local https://example/?signed</Request></Error>`)
 				return
 			}
 			b, e := io.ReadAll(r.Body)
@@ -265,9 +266,8 @@ func testPipeline(t *testing.T, extra string) {
 	if e = next(); !errors.Is(e, upload) {
 		t.Fatal(e)
 	}
-	var uploadDetails int
-	if err := db.QueryRow("SELECT count(*) FROM events WHERE job=1 AND kind='upload_detail'").Scan(&uploadDetails); err != nil || uploadDetails != 1 {
-		t.Fatalf("expected 1 upload_detail event, got count=%d err=%v", uploadDetails, err)
+	if d := recordedFailure(t, "upload_failed"); d.Message != "S3 PUT -> 503: SlowDown retry later" || d.Attempts != maxUploadAttempts || d.Site != "upload.put" {
+		t.Fatalf("unexpected upload failure detail: %+v", d)
 	}
 	var scratch int64
 	filepath.Walk("scratch", func(_ string, i os.FileInfo, e error) error {

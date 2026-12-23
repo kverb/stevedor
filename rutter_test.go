@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -465,7 +466,7 @@ func TestProgressMeasurements(t *testing.T) {
 		return post(make([]byte, size), n, 0, size)
 	})
 	// Both volumes verify, then the fixture fails the archive signature check.
-	if _, e = j.acquire(m); e != unsupported {
+	if _, e = j.acquire(m); !errors.Is(e, unsupported) {
 		t.Fatal(e)
 	}
 	remoteCheck(t, "SELECT reached FROM rutter_attempts", "2")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"reflect"
@@ -71,7 +72,7 @@ func TestUnsupportedPackageInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, src := range []string{src, src + ".rar"} {
-		if err := (job{}).packageFile(t.Context(), src, t.TempDir()); err != unsupported {
+		if err := (job{}).packageFile(t.Context(), src, t.TempDir()); !errors.Is(err, unsupported) {
 			t.Fatalf("%s: expected unsupported_format, got %v", src, err)
 		}
 	}

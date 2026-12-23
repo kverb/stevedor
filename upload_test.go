@@ -87,9 +87,9 @@ func TestPutS3RetriesTransientErrorsAndRewindsBody(t *testing.T) {
 
 	err := putS3(context.Background(), testS3Client(srv), "seg00000.m4s", "native/a/1/seg00000.m4s", path, digest, size)
 	if err != nil {
-		var uf *uploadFailure
-		if errors.As(err, &uf) {
-			t.Fatalf("expected retry recovery, got: %v detail=%+v", err, uf.detail)
+		var d *failureDetail
+		if errors.As(err, &d) {
+			t.Fatalf("expected retry recovery, got: %v detail=%+v", err, d)
 		}
 		t.Fatalf("expected retry recovery, got: %v", err)
 	}
@@ -132,12 +132,12 @@ func TestPutS3FailsFastOnPermanent403WithDetail(t *testing.T) {
 	if puts.Load() != 1 {
 		t.Fatalf("expected no retry on 403, got %d PUT attempts", puts.Load())
 	}
-	var uf *uploadFailure
-	if !errors.As(err, &uf) {
-		t.Fatalf("expected *uploadFailure, got %T", err)
+	var d *failureDetail
+	if !errors.As(err, &d) {
+		t.Fatalf("expected *failureDetail, got %T", err)
 	}
-	if !strings.Contains(uf.detail.Err, "403") || !strings.Contains(uf.detail.Err, "SignatureDoesNotMatch") {
-		t.Fatalf("expected 403 detail preserved, got %+v", uf.detail)
+	if !strings.Contains(d.Message, "403") || !strings.Contains(d.Message, "SignatureDoesNotMatch") || d.Attempts != 1 || d.Site != "upload.put" {
+		t.Fatalf("expected 403 detail preserved, got %+v", d)
 	}
 }
 

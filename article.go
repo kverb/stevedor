@@ -33,6 +33,7 @@ type mediaFile struct {
 }
 
 type manifest struct {
+	sourceName     string
 	legacyStem     string
 	ignored        []mediaFile
 	contentBytes   int64
@@ -107,11 +108,12 @@ func (m *manifest) selectFeature(files []mediaFile) error {
 			continue
 		}
 		if file.Bytes*10 >= feature.Bytes && !subordinate.MatchString(file.Name) {
-			return errors.New("ambiguous_media")
+			return ambiguous(files, best, i)
 		}
 		file.parts = nil
 		m.ignored = append(m.ignored, file)
 	}
+	m.sourceName = feature.Name
 	m.segments, m.contentBytes = feature.parts, feature.Bytes
 	return nil
 }
@@ -132,6 +134,7 @@ func parse(s string) (m manifest, e error) {
 	}
 	var payload, parity []string
 	var files []mediaFile
+	var classicName string
 	vols := map[int][]segment{}
 	for _, file := range doc.Files {
 		par := strings.Contains(strings.ToLower(file.Subject), ".par2")
@@ -161,7 +164,7 @@ func parse(s string) (m manifest, e error) {
 		}
 		if par {
 			if len(m.pars) >= 64 {
-				return m, unsupported
+				return m, refused("parse.parity_limit", mediaName(file.Subject), nil)
 			}
 			if strings.Contains(strings.ToLower(file.Subject), ".vol") {
 				m.pars = append(m.pars, file.Parts)
@@ -175,13 +178,17 @@ func parse(s string) (m manifest, e error) {
 			if n < 1 || n > 1000 || vols[n] != nil {
 				return m, invalid
 			}
+			if n == 1 {
+				m.sourceName = mediaName(file.Subject)
+			}
 			vols[n] = file.Parts
 		} else {
 			name := mediaName(file.Subject)
 			if stem, n := classicVolume(name); n > 1 {
 				if m.legacyStem != "" && !strings.EqualFold(m.legacyStem, stem) {
-					return m, unsupported
+					return m, refused("parse.classic_stems", name, nil)
 				}
+				classicName = name
 				m.legacyStem = stem
 			}
 			files = append(files, mediaFile{name, size, file.Parts})
@@ -192,12 +199,15 @@ func parse(s string) (m manifest, e error) {
 	}
 	if len(vols) > 0 || m.legacyStem != "" {
 		if len(vols) > 0 && m.legacyStem != "" {
-			return m, unsupported
+			return m, refused("parse.mixed_volumes", classicName, nil)
 		}
 		for _, f := range files {
 			if stem, n := classicVolume(f.Name); n != 0 && strings.EqualFold(stem, m.legacyStem) {
 				if vols[n] != nil {
 					return m, invalid
+				}
+				if n == 1 {
+					m.sourceName = f.Name
 				}
 				vols[n] = f.parts
 				m.contentBytes += f.Bytes
@@ -205,7 +215,7 @@ func parse(s string) (m manifest, e error) {
 			}
 			name := strings.ToLower(f.Name)
 			if !strings.HasSuffix(name, ".nfo") && !strings.HasSuffix(name, ".sfv") {
-				return m, unsupported
+				return m, refused("parse.archive_extra", f.Name, nil)
 			}
 			f.parts = nil
 			m.ignored = append(m.ignored, f)
@@ -253,7 +263,7 @@ func decode(raw []byte, num int) (p part, err error) {
 	}
 	head, name, ok := strings.Cut(scan.Text(), " name=")
 	if !ok || name == "" || strings.ContainsAny(name, "/\\") || name == ".." {
-		return p, unsupported
+		return p, refused("decode.article_name", name, nil)
 	}
 	h := fields(head)
 	p.total = number(h["size"])

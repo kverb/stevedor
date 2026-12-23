@@ -5,6 +5,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -12,25 +14,37 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 )
 
 type s3StatusError struct {
-	method string
-	path   string
-	status int
-	body   string
+	method  string
+	status  int
+	message string
 }
 
 func (e *s3StatusError) Error() string {
-	return fmt.Sprintf("S3 %s %s -> %d: %s", e.method, e.path, e.status, e.body)
+	return fmt.Sprintf("S3 %s -> %d: %s", e.method, e.status, e.message)
 }
 
 func (e *s3StatusError) retryable() bool {
 	return e.status == http.StatusRequestTimeout || e.status == http.StatusTooManyRequests || e.status >= 500
 }
+
+type s3TransportError struct {
+	method string
+	msg    string
+	cause  error
+}
+
+func (e *s3TransportError) Error() string {
+	return fmt.Sprintf("S3 %s: %s", e.method, e.msg)
+}
+
+func (e *s3TransportError) Unwrap() error { return e.cause }
 
 func isRetryableUploadErr(err error) bool {
 	if err == nil {
@@ -215,16 +229,34 @@ const emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b
 func (c *s3Client) do(req *http.Request) (*http.Response, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		var u *url.Error
+		if errors.As(err, &u) {
+			err = u.Err
+		}
+		return nil, &s3TransportError{
+			method: req.Method,
+			msg:    c.safeText(err.Error()),
+			cause:  err,
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
+		// Never persist a full error document (it may echo the signed request).
+		var problem struct{ Code, Message string }
+		if xml.Unmarshal(body, &problem) != nil && json.Unmarshal(body, &problem) != nil {
+			problem.Message = strings.TrimSpace(string(body))
+			if strings.HasPrefix(problem.Message, "<") || strings.HasPrefix(problem.Message, "{") {
+				problem.Message = ""
+			}
+		}
+		if problem.Message == "" {
+			problem.Message = http.StatusText(resp.StatusCode)
+		}
 		return nil, &s3StatusError{
-			method: req.Method,
-			path:   req.URL.Path,
-			status: resp.StatusCode,
-			body:   strings.TrimSpace(string(body)),
+			method:  req.Method,
+			status:  resp.StatusCode,
+			message: strings.TrimSpace(c.safeText(problem.Code) + " " + c.safeText(problem.Message)),
 		}
 	}
 	return resp, nil
@@ -234,7 +266,7 @@ func (c *s3Client) do(req *http.Request) (*http.Response, error) {
 func (c *s3Client) head(ctx context.Context, key string) (int64, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.objectURL(key), nil)
 	if err != nil {
-		return 0, "", err
+		return 0, "", errors.New("S3 HEAD: invalid request URL")
 	}
 	c.sign(req, emptyHash, nil)
 	resp, err := c.do(req)
@@ -243,4 +275,19 @@ func (c *s3Client) head(ctx context.Context, key string) (int64, string, error) 
 	}
 	defer resp.Body.Close()
 	return resp.ContentLength, resp.Header.Get("x-amz-meta-sha256"), nil
+}
+
+// Discard messages that could contain a URL, signed fields or header dumps.
+var sensitiveText = regexp.MustCompile(`(?i)://|[?]|authorization|credential|x-amz-|signature=|signedheaders|cookie|^([a-z0-9]+-)+[a-z0-9]+:|^host:|bearer |[\r\n]`)
+
+func (c *s3Client) safeText(s string) string {
+	if sensitiveText.MatchString(s) {
+		return "[redacted]"
+	}
+	for _, secret := range []string{c.accessKey, c.secretKey} {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
 }

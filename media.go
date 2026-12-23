@@ -24,38 +24,21 @@ const maxUploadAttempts = 4
 // uploadBackoffBase is overridden in unit tests for fast deterministic retries.
 var uploadBackoffBase = 250 * time.Millisecond
 
-type uploadDetail struct {
-	File     string `json:"file"`
-	Key      string `json:"key"`
-	Size     int64  `json:"size"`
-	Attempts int    `json:"attempts"`
-	Stage    string `json:"stage"`
-	Err      string `json:"err"`
-}
-
-type uploadFailure struct {
-	detail uploadDetail
-}
-
-func (e *uploadFailure) Error() string { return upload.Error() }
-func (e *uploadFailure) Unwrap() error { return upload }
-
 func newUploadFailure(file, key string, size int64, attempts int, stage string, err error) error {
 	msg := ""
 	if err != nil {
 		msg = err.Error()
-		if len(msg) > 512 {
-			msg = msg[:512]
-		}
 	}
-	return &uploadFailure{detail: uploadDetail{
-		File:     file,
-		Key:      key,
-		Size:     size,
-		Attempts: attempts,
-		Stage:    stage,
-		Err:      msg,
-	}}
+	return &failureDetail{
+		cause:     upload,
+		Site:      "upload." + stage,
+		Name:      file,
+		Extension: filepath.Ext(file),
+		Key:       key,
+		Size:      size,
+		Attempts:  attempts,
+		Message:   msg,
+	}
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -82,7 +65,7 @@ func configuredS3Client() (*s3Client, bool, error) {
 		http:      newS3HTTPClient(),
 	}
 	if !strings.HasPrefix(endpoint, "https://") || c.bucket == "" || c.accessKey == "" || c.secretKey == "" {
-		return nil, true, errors.New("invalid S3 configuration (require https endpoint, bucket, key, secret)")
+		return nil, true, errors.New("invalid S3 configuration")
 	}
 	return c, true, nil
 }
@@ -111,6 +94,9 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	var sig [8]byte
 	n, _ := io.ReadFull(f, sig[:])
 	f.Close()
+	if j.sourceName == "" {
+		j.sourceName = filepath.Base(src)
+	}
 	protocol := "file"
 	container := mediaFormat(sig[:n])
 	if string(sig[:4]) == "Rar!" {
@@ -130,7 +116,7 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	case "mp4":
 		// Auto-detect MP4 in both ffprobe and ffmpeg.
 	default:
-		return unsupported
+		return refused("package.signature", j.sourceName, sig[:n])
 	}
 	filename := "source." + container
 	input := append([]string{"-protocol_whitelist", protocol}, demuxer...)
@@ -265,8 +251,8 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		}
 		tmp := j.dir + "/building"
 		e = j.packageFile(ctx, src, tmp)
-		if e == unsupported && strings.HasSuffix(src, ".rar") {
-			path, err := extract(src, j.dir+"/media", max(1, j.volumes))
+		if errors.Is(e, unsupported) && strings.HasSuffix(src, ".rar") {
+			path, err := extractNamed(src, j.dir+"/media", max(1, j.volumes), j.sourceName)
 			if err != nil {
 				return "", err
 			}
@@ -375,7 +361,7 @@ func putLocal(name, key, path, digest string, size int64) error {
 	if hash, n, e := fileSHA256(tmpPath); e != nil || hash != digest || n != size {
 		os.Remove(tmpPath)
 		if e == nil {
-			e = fmt.Errorf("local checksum/size mismatch: got %d bytes sha256=%s, want %d sha256=%s", n, hash, size, digest)
+			e = errors.New("local upload checksum or size mismatch")
 		}
 		return newUploadFailure(name, key, size, 1, "local_verify", e)
 	}
@@ -411,7 +397,7 @@ func putS3(ctx context.Context, c *s3Client, name, key, path, digest string, siz
 		}
 		req, e := http.NewRequestWithContext(ctx, http.MethodPut, objURL, io.NopCloser(f))
 		if e != nil {
-			return newUploadFailure(name, key, size, attempt, "request", e)
+			return newUploadFailure(name, key, size, attempt, "request", errors.New("S3 PUT: invalid request URL"))
 		}
 		req.ContentLength = size
 		req.Header.Set("Content-Type", ct)
@@ -446,7 +432,7 @@ func putS3(ctx context.Context, c *s3Client, name, key, path, digest string, siz
 				return newUploadFailure(name, key, size, putAttempts+attempt-1, "head_verify", headErr)
 			}
 		} else {
-			headErr = fmt.Errorf("head mismatch: got %d bytes sha256=%s, want %d sha256=%s", n, h, size, digest)
+			headErr = fmt.Errorf("S3 HEAD: expected %d bytes, got %d, checksum match=%t", size, n, h == digest)
 			if attempt == maxUploadAttempts {
 				return newUploadFailure(name, key, size, putAttempts+attempt-1, "head_verify", headErr)
 			}
