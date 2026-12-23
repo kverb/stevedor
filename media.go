@@ -177,7 +177,12 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	args := []string{"-nostdin", "-v", "error", "-xerror"}
 	args = append(args, input...)
 	args = append(args, "-i", src,
-		"-map", video.mapping(), "-map", audio.mapping(), "-c", "copy")
+		"-map", video.mapping(), "-map", audio.mapping(), "-c:v", "copy")
+	if audio.SourceCodec == "flac" {
+		args = append(args, "-c:a", "aac", "-b:a", "256k")
+	} else {
+		args = append(args, "-c:a", "copy")
+	}
 	if video.Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
 	}

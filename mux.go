@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,7 +65,7 @@ func (d muxDiagnostic) failure(plan streamPlan) error {
 	if strings.Contains(msg, "not currently supported in container") || strings.Contains(msg, "could not find tag for codec") || strings.Contains(msg, "in mp4 support is experimental") {
 		for _, t := range plan.Kept {
 			if strings.Contains(msg, "codec "+t.Codec+" ") || strings.Contains(msg, t.Codec+" in mp4") {
-				return &codecFailure{role: t.Role, found: []string{t.Codec}}
+				return &codecFailure{role: t.Role, found: []string{cmp.Or(t.SourceCodec, t.Codec)}}
 			}
 		}
 		return errors.New("unsupported_fmp4_codec")

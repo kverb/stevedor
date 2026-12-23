@@ -19,16 +19,17 @@ type sourceStream struct {
 }
 
 var videoTags = map[string]string{"h264": "avc1", "hevc": "hvc1", "av1": "av01"}
-var audioCodecs = []string{"aac", "ac3", "eac3", "dts", "truehd"}
+var copyAudioCodecs = []string{"aac", "ac3", "eac3", "dts", "truehd"}
 
 type track struct {
-	Tag      string `json:"tag,omitempty"`
-	Index    int    `json:"index"`
-	Codec    string `json:"codec"`
-	Role     string `json:"role,omitempty"`
-	Reason   string `json:"reason,omitempty"`
-	Language string `json:"language,omitempty"`
-	Name     string `json:"name,omitempty"`
+	Tag         string `json:"tag,omitempty"`
+	Index       int    `json:"index"`
+	Codec       string `json:"codec"`
+	SourceCodec string `json:"source_codec,omitempty"` // Set only when transcoding.
+	Role        string `json:"role,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	Language    string `json:"language,omitempty"`
+	Name        string `json:"name,omitempty"`
 }
 
 func (t track) mapping() string { return fmt.Sprintf("0:%d", t.Index) }
@@ -62,7 +63,7 @@ func sidecarName(lang string, index int) string {
 func selectStreams(streams []sourceStream) (streamPlan, error) {
 	plan := streamPlan{[]track{}, []track{}, []track{}}
 	for _, role := range []string{"video", "audio"} {
-		chosen := -1
+		chosen, flac := -1, -1
 		found := []string{}
 		for i, s := range streams {
 			if s.Type != role {
@@ -73,7 +74,13 @@ func selectStreams(streams []sourceStream) (streamPlan, error) {
 				chosen = i
 				break
 			}
-			if role == "audio" && slices.Contains(audioCodecs, s.Codec) {
+			// Even a default FLAC track is a fallback to any copyable audio.
+			if role == "audio" && s.Codec == "flac" {
+				if flac < 0 || (s.Disposition.Default != 0 && streams[flac].Disposition.Default == 0) {
+					flac = i
+				}
+			}
+			if role == "audio" && slices.Contains(copyAudioCodecs, s.Codec) {
 				if chosen < 0 {
 					chosen = i
 				}
@@ -82,6 +89,10 @@ func selectStreams(streams []sourceStream) (streamPlan, error) {
 					break
 				}
 			}
+		}
+		if chosen < 0 && flac >= 0 {
+			plan.Kept = append(plan.Kept, track{Index: streams[flac].Index, Codec: "aac", SourceCodec: "flac", Role: role})
+			continue
 		}
 		if chosen < 0 {
 			return plan, &codecFailure{role, found}

@@ -32,6 +32,9 @@ func makeMedia(t *testing.T, video, audio, subs string, coverFirst, cover, dual 
 	if audio == "truehd" || audio == "dca" {
 		args = append(args, "-ar", "48000", "-ac", "2", "-strict", "-2")
 	}
+	if audio == "flac" {
+		args = append(args, "-ac", "6")
+	}
 	if video == "libaom-av1" {
 		args = append(args, "-cpu-used", "8", "-strict", "-2")
 	}
@@ -95,6 +98,7 @@ func TestPackaging(t *testing.T) {
 		{"cover-first", "libx264", "aac", "", true, true, false, 1, 2, ""},
 		{"default-audio", "libx264", "aac", "", false, false, true, 0, 2, ""},
 		{"ac3", "libx264", "ac3", "", false, false, false, 0, 1, ""},
+		{"flac", "libx264", "flac", "", false, false, false, 0, 1, ""},
 		{"hevc", "libx265", "aac", "", false, false, false, 0, 1, ""},
 		{"hevc-mp4", "libx265", "aac", "", false, false, false, 0, 1, ""},
 		{"rar-hevc-mp4", "libx265", "aac", "", false, false, false, 0, 1, ""},
@@ -213,6 +217,17 @@ func TestPackaging(t *testing.T) {
 			if audio == "dca" {
 				audio = "dts"
 			}
+			if audio == "flac" {
+				audio = "aac"
+				if p.Kept[1].SourceCodec != "flac" {
+					t.Fatal(p)
+				}
+				for _, name := range []string{"playlist.m3u8", "init.mp4", "seg00000.m4s"} {
+					if info, err := os.Stat("objects/" + m.Prefix + name); err != nil || info.Size() == 0 {
+						t.Fatalf("missing or empty %s: %v", name, err)
+					}
+				}
+			}
 			tag := map[string]string{"h264": "avc1", "hevc": "hvc1", "av1": "av01"}[video]
 			if p.Kept[0].Codec != video || p.Kept[0].Tag != tag || p.Kept[1].Codec != audio {
 				t.Fatal(p)
@@ -236,10 +251,16 @@ func TestPackaging(t *testing.T) {
 				t.Fatalf("expected hev1 input, got %+v", pkg.Streams)
 			}
 			var normal struct {
-				Streams []struct{ Kind, Codec string }
+				Streams []struct {
+					Kind, Codec string
+					Layout      string `json:"channel_layout"`
+				}
 			}
 			if json.Unmarshal(m.Probe, &normal) != nil || len(normal.Streams) != 2 || normal.Streams[0].Kind != "video" || normal.Streams[0].Codec != video || normal.Streams[1].Kind != "audio" || normal.Streams[1].Codec != audio {
 				t.Fatalf("wrong probe: %s", m.Probe)
+			}
+			if tc.audio == "flac" && normal.Streams[1].Layout != "5.1" {
+				t.Fatalf("expected 5.1 AAC, got %s", m.Probe)
 			}
 			out, e := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,codec_tag_string,sample_rate", "-of", "json", "objects/"+m.Prefix+"playlist.m3u8").CombinedOutput()
 			var got struct {
@@ -288,6 +309,36 @@ func TestMixedCodecSelection(t *testing.T) {
 	}
 }
 
+func TestFLACSelection(t *testing.T) {
+	video := sourceStream{Index: 0, Type: "video", Codec: "h264"}
+	flac := sourceStream{Index: 1, Type: "audio", Codec: "flac"}
+	flac.Disposition.Default = 1
+	aac := sourceStream{Index: 2, Type: "audio", Codec: "aac"}
+	plan, err := selectStreams([]sourceStream{video, flac})
+	if err != nil || plan.Kept[1] != (track{Index: 1, Role: "audio", Codec: "aac", SourceCodec: "flac"}) {
+		t.Fatal(plan, err)
+	}
+	for _, streams := range [][]sourceStream{{video, flac, aac}, {video, aac, flac}} {
+		plan, err := selectStreams(streams)
+		if err != nil || plan.Kept[1] != (track{Index: 2, Role: "audio", Codec: "aac"}) {
+			t.Fatal(plan, err)
+		}
+	}
+}
+
+func TestUnsupportedAudioSelection(t *testing.T) {
+	for _, codec := range []string{"opus", "mp3", "pcm_s16le"} {
+		_, err := selectStreams([]sourceStream{
+			{Index: 0, Type: "video", Codec: "h264"},
+			{Index: 1, Type: "audio", Codec: codec},
+		})
+		var failure *codecFailure
+		if !errors.As(err, &failure) || err.Error() != "unsupported_audio_codec" || !reflect.DeepEqual(failure.found, []string{codec}) {
+			t.Fatalf("%s: unexpected failure %+v", codec, err)
+		}
+	}
+}
+
 func TestMuxDiagnostic(t *testing.T) {
 	plan := streamPlan{Kept: []track{{Role: "video", Codec: "hevc"}, {Role: "audio", Codec: "truehd"}}}
 	for _, text := range []string{"Could not find tag for codec truehd in stream #1, codec not currently supported in container", "truehd in MP4 support is experimental, add '-strict -2' if you want to use it."} {
@@ -299,5 +350,11 @@ func TestMuxDiagnostic(t *testing.T) {
 	}
 	if muxDiagnostic("No space left on device").failure(plan) != processing {
 		t.Fatal("misclassified processing error")
+	}
+	plan.Kept[1] = track{Role: "audio", Codec: "aac", SourceCodec: "flac"}
+	err := muxDiagnostic("Could not find tag for codec aac in stream #1").failure(plan)
+	failure, ok := err.(*codecFailure)
+	if !ok || !reflect.DeepEqual(failure.found, []string{"flac"}) {
+		t.Fatalf("expected FLAC source in codec detail, got %+v", err)
 	}
 }
