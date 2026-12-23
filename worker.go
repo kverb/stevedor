@@ -26,6 +26,7 @@ type job struct {
 	slot                           int
 	id, gen                        int
 	attempt, acq, nzb, dir, prefix string
+	sourceName                     string
 }
 
 var stopped = errors.New("control_stop")
@@ -80,6 +81,7 @@ func (j job) run() error {
 	if e != nil {
 		return e
 	}
+	j.sourceName = m.sourceName
 	if len(m.ignored) > 0 {
 		detail, err := json.Marshal(m.ignored)
 		if err != nil {
@@ -267,7 +269,7 @@ func (j job) transfer(segments []segment, f *os.File, stats *downloadDetail) err
 					if e == nil {
 						break
 					}
-					if e == auth || e == unsupported {
+					if e == auth || errors.Is(e, unsupported) {
 						break
 					}
 				}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"time"
 )
 
@@ -14,23 +15,23 @@ import (
 func virtual(src string) (string, string, func(), error) {
 	files, e := rar.List(src, rar.SkipCheck, rar.MaxDictionarySize(64<<20))
 	if e != nil || len(files) != 1 {
-		return "", "", nil, unsupported
+		return "", "", nil, refused("virtual.list", filepath.Base(src), nil)
 	}
 	entry := files[0]
 	f, e := entry.Open()
 	if e != nil {
-		return "", "", nil, unsupported
+		return "", "", nil, refused("virtual.open", entry.Name, nil)
 	}
 	_, ok := f.(io.ReadSeeker)
 	var head [8]byte
 	n, e := io.ReadFull(f, head[:])
 	f.Close()
 	if !ok || (e != nil && e != io.ErrUnexpectedEOF) {
-		return "", "", nil, unsupported
+		return "", "", nil, refused("virtual.read", entry.Name, head[:n])
 	}
 	format := mediaFormat(head[:n])
 	if format == "" {
-		return "", "", nil, unsupported
+		return "", "", nil, refused("virtual.signature", entry.Name, head[:n])
 	}
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {

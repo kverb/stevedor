@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"github.com/joamag/parchive-go/par2"
 	"hash/crc32"
 	"io"
@@ -107,7 +108,7 @@ func TestRAR(t *testing.T) {
 			t.Fatal(e)
 		}
 		path, e := extract("test.rar", "fixed", 1)
-		if e != c.want {
+		if !errors.Is(e, c.want) {
 			t.Fatal(c.name, e)
 		}
 		if e == nil {

@@ -64,6 +64,12 @@ func (j job) fail(state string, cause error) error {
 		return e
 	}
 	n, _ := r.RowsAffected()
+	var detail *failureDetail
+	if n == 1 && errors.As(cause, &detail) {
+		if e = detail.record(tx, j.id); e != nil {
+			return e
+		}
+	}
 	if download, ok := cause.(*downloadFailure); ok && !download.reported && n == 1 {
 		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'download_detail',?)", j.id, download.detail.json()); e != nil {
 			return e

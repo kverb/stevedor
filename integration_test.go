@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -157,6 +158,7 @@ func testPipeline(t *testing.T, extra string) {
 					return
 				}
 				w.WriteHeader(503)
+				io.WriteString(w, `<Error><Code>SlowDown</Code><Message>retry later</Message><Request>Authorization: local https://example/?signed</Request></Error>`)
 				return
 			}
 			b, e := io.ReadAll(r.Body)
@@ -261,8 +263,11 @@ func testPipeline(t *testing.T, extra string) {
 		}
 	}
 
-	if e = next(); e != upload {
+	if e = next(); !errors.Is(e, upload) {
 		t.Fatal(e)
+	}
+	if d := recordedFailure(t, "upload_failed"); d.Message != "S3 PUT -> 503: SlowDown retry later" {
+		t.Fatal(d.Message)
 	}
 	var scratch int64
 	filepath.Walk("scratch", func(_ string, i os.FileInfo, e error) error {

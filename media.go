@@ -43,6 +43,9 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	var sig [8]byte
 	n, _ := io.ReadFull(f, sig[:])
 	f.Close()
+	if j.sourceName == "" {
+		j.sourceName = filepath.Base(src)
+	}
 	protocol := "file"
 	container := mediaFormat(sig[:n])
 	if string(sig[:4]) == "Rar!" {
@@ -62,7 +65,7 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	case "mp4":
 		// Auto-detect MP4 in both ffprobe and ffmpeg.
 	default:
-		return unsupported
+		return refused("package.signature", j.sourceName, sig[:n])
 	}
 	filename := "source." + container
 	input := append([]string{"-protocol_whitelist", protocol}, demuxer...)
@@ -197,8 +200,8 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		}
 		tmp := j.dir + "/building"
 		e = j.packageFile(ctx, src, tmp)
-		if e == unsupported && strings.HasSuffix(src, ".rar") {
-			path, err := extract(src, j.dir+"/media", max(1, j.volumes))
+		if errors.Is(e, unsupported) && strings.HasSuffix(src, ".rar") {
+			path, err := extractNamed(src, j.dir+"/media", max(1, j.volumes), j.sourceName)
 			if err != nil {
 				return "", err
 			}
@@ -240,7 +243,7 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		name, digest, size := o.Name, o.SHA256, o.Bytes
 		path := out + "/" + name
 		if e = put(ctx, j.prefix+name, path, digest, size); e != nil {
-			return "", upload
+			return "", &failureDetail{cause: upload, Site: "upload.put", Message: e.Error()}
 		}
 		uploaded += size
 		j.progress.update(uploading, uploaded, total)
@@ -275,34 +278,38 @@ func put(ctx context.Context, key, path, digest string, size int64) error {
 		}
 		ce := tmp.Close()
 		if e != nil || ce != nil {
-			return upload
+			return errors.Join(e, ce)
 		}
-		if hash, n, e := fileSHA256(dst + ".tmp"); e != nil || hash != digest || n != size {
-			return upload
+		if hash, n, e := fileSHA256(dst + ".tmp"); e != nil {
+			return e
+		} else if hash != digest || n != size {
+			return errors.New("local upload checksum or size mismatch")
 		}
 		return os.Rename(dst+".tmp", dst)
 	}
 	c := s3Client{strings.TrimSuffix(endpoint, "/"), os.Getenv("S3_BUCKET"), os.Getenv("S3_KEY"), os.Getenv("S3_SECRET"), &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	if !strings.HasPrefix(endpoint, "https://") || c.bucket == "" || c.accessKey == "" || c.secretKey == "" {
-		return upload
+		return errors.New("invalid S3 configuration")
 	}
 	if n, h, e := c.head(ctx, key); e == nil && n == size && h == digest {
 		return nil
 	}
 	req, e := http.NewRequestWithContext(ctx, "PUT", c.objectURL(key), f)
 	if e != nil {
-		return upload
+		return errors.New("S3 PUT: invalid request URL")
 	}
 	req.ContentLength = size
 	req.Header.Set("Content-Type", map[string]string{".vtt": "text/vtt", ".mp4": "video/mp4", ".m4s": "video/iso.segment", ".json": "application/json", ".m3u8": "application/vnd.apple.mpegurl"}[filepath.Ext(path)])
 	c.sign(req, digest, map[string]string{"x-amz-meta-sha256": digest})
 	resp, e := c.do(req)
 	if e != nil {
-		return upload
+		return e
 	}
 	resp.Body.Close()
-	if n, h, e := c.head(ctx, key); e != nil || n != size || h != digest {
-		return upload
+	if n, h, e := c.head(ctx, key); e != nil {
+		return e
+	} else if n != size || h != digest {
+		return fmt.Errorf("S3 HEAD: expected %d bytes, got %d, checksum match=%t", size, n, h == digest)
 	}
 	return nil
 }

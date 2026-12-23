@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -152,7 +153,7 @@ func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) 
 		if d.Fetched > d.Budget {
 			return p.reject("fetched_for_repair")
 		}
-		if e == unsupported {
+		if errors.Is(e, unsupported) {
 			return p.reject("article_name")
 		}
 		if e == missing || e == corrupt {

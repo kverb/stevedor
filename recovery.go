@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	rar "github.com/nwaples/rardecode/v2"
@@ -64,20 +65,20 @@ func (j job) acquire(m manifest) (string, error) {
 			return "", e
 		}
 		expected := max(1, len(m.volumes))
-		if path, e := extract(src, "", expected); e == nil {
+		if path, e := extractNamed(src, "", expected, m.sourceName); e == nil {
 			j.progress.update(verifying, 1, 1)
 			return path, nil
-		} else if e != unsupported {
+		} else if !errors.Is(e, unsupported) {
 			return "", e
 		}
-		path, err := extract(src, j.dir+"/media", expected)
+		path, err := extractNamed(src, j.dir+"/media", expected, m.sourceName)
 		if err == nil {
 			j.progress.update(verifying, 1, 1)
 		}
 		return path, err
 	}
 	if len(m.volumes) > 0 {
-		return "", unsupported
+		return "", refused("acquire.volume_signature", m.sourceName, sig[:])
 	}
 	j.progress.update(verifying, 1, 1)
 	return src, nil
@@ -112,12 +113,16 @@ func volumeName(base string, n int, classic bool) string {
 }
 
 func extract(src, dst string, expected int) (string, error) {
+	return extractNamed(src, dst, expected, filepath.Base(src))
+}
+
+func extractNamed(src, dst string, expected int, name string) (string, error) {
 	r, e := rar.OpenReader(src, rar.MaxDictionarySize(64<<20))
 	if errors.Is(e, rar.ErrArchiveEncrypted) {
 		return "", password
 	}
 	if e != nil {
-		return "", unsupported
+		return "", refused("extract.open", name, nil)
 	}
 	defer r.Close()
 	h, e := r.Next()
@@ -125,24 +130,24 @@ func extract(src, dst string, expected int) (string, error) {
 		return "", password
 	}
 	if e != nil {
-		return "", unsupported
+		return "", refused("extract.header", name, nil)
 	}
 	if h.Encrypted || h.HeaderEncrypted {
 		return "", password
 	}
 	if !h.Mode().IsRegular() || h.LinkType != 0 || h.IsDir || strings.ContainsAny(h.Name, "/\\:") || h.Name == ".." || h.UnKnownSize || h.UnPackedSize <= 0 || h.UnPackedSize > 128<<30 {
-		return "", unsupported
+		return "", refused("extract.entry", h.Name, nil)
 	}
 	if dst == "" {
 		if h.Solid || (expected == 1 && h.PackedSize != h.UnPackedSize) {
-			return "", unsupported
+			return "", refused("extract.virtual_storage", h.Name, nil)
 		}
 		n, e := io.Copy(io.Discard, io.LimitReader(r, h.UnPackedSize+1))
 		if e != nil || n != h.UnPackedSize {
 			return "", corrupt
 		}
 		if _, e = r.Next(); e != io.EOF || len(r.Volumes()) != expected {
-			return "", unsupported
+			return "", refused("extract.virtual_volumes", h.Name, nil)
 		}
 		return src, nil
 	}
@@ -159,7 +164,7 @@ func extract(src, dst string, expected int) (string, error) {
 		return "", corrupt
 	}
 	if _, e = r.Next(); e != io.EOF || len(r.Volumes()) != expected {
-		return "", unsupported
+		return "", refused("extract.volumes", h.Name, nil)
 	}
 	return dst, os.Rename(dst+".tmp", dst)
 }
