@@ -84,14 +84,23 @@ func enqueue(c command, remoteID int64) (string, error) {
 			// Parse rejections precede job creation. Correlate by attempt instead.
 			if detail, ok := e.(*failureDetail); ok {
 				detail.Attempt, detail.Generation, detail.RemoteID = c.Attempt, c.Generation, remoteID
-				if err := detail.record(tx, nil); err != nil {
-					return "", err
-				}
 				if remoteID == 0 {
-					if err := tx.Commit(); err != nil {
+					var exists bool
+					if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM events WHERE job IS NULL AND kind='failure_detail' AND json_extract(reason,'$.attempt')=? AND json_extract(reason,'$.generation')=? AND json_extract(reason,'$.site')=? AND coalesce(json_extract(reason,'$.rutter_attempt_id'),0)=0)`, c.Attempt, c.Generation, detail.Site).Scan(&exists); err != nil {
 						return "", err
 					}
+					if !exists {
+						if err := detail.record(tx, nil); err != nil {
+							return "", err
+						}
+						if err := tx.Commit(); err != nil {
+							return "", err
+						}
+					}
 					return "", e
+				}
+				if err := detail.record(tx, nil); err != nil {
+					return "", err
 				}
 			}
 			if remoteID != 0 {

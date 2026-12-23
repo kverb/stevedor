@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -31,7 +32,7 @@ func (e *s3StatusError) Error() string {
 }
 
 func (e *s3StatusError) retryable() bool {
-	return e.status == http.StatusRequestTimeout || e.status == http.StatusTooManyRequests || e.status >= 500
+	return e.status == http.StatusRequestTimeout || e.status == http.StatusTooManyRequests || (e.status >= 500 && e.status <= 599)
 }
 
 type s3TransportError struct {
@@ -60,12 +61,16 @@ func isRetryableUploadErr(err error) bool {
 	if errors.As(err, &st) {
 		return st.retryable()
 	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
 	var ne net.Error
-	if errors.As(err, &ne) {
-		return ne.Timeout() || ne.Temporary()
+	if errors.As(err, &ne) && (ne.Timeout() || ne.Temporary()) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "connection refused") ||
 		strings.Contains(msg, "broken pipe") ||
 		strings.Contains(msg, "use of closed network connection") ||
 		strings.Contains(msg, "tls handshake timeout") ||
@@ -245,18 +250,30 @@ func (c *s3Client) do(req *http.Request) (*http.Response, error) {
 		// Never persist a full error document (it may echo the signed request).
 		var problem struct{ Code, Message string }
 		if xml.Unmarshal(body, &problem) != nil && json.Unmarshal(body, &problem) != nil {
-			problem.Message = strings.TrimSpace(string(body))
-			if strings.HasPrefix(problem.Message, "<") || strings.HasPrefix(problem.Message, "{") {
-				problem.Message = ""
+			msg := strings.TrimSpace(string(body))
+			if len(msg) <= 256 &&
+				!strings.HasPrefix(msg, "<") &&
+				!strings.HasPrefix(msg, "{") &&
+				!strings.HasPrefix(msg, "[") &&
+				!strings.ContainsAny(msg, "\r\n") {
+				problem.Message = msg
 			}
 		}
 		if problem.Message == "" {
 			problem.Message = http.StatusText(resp.StatusCode)
 		}
+		code := c.safeText(problem.Code)
+		if code != "[redacted]" && len(code) > 64 {
+			code = code[:64]
+		}
+		msg := c.safeText(problem.Message)
+		if msg != "[redacted]" && len(msg) > 256 {
+			msg = msg[:256]
+		}
 		return nil, &s3StatusError{
 			method:  req.Method,
 			status:  resp.StatusCode,
-			message: strings.TrimSpace(c.safeText(problem.Code) + " " + c.safeText(problem.Message)),
+			message: strings.TrimSpace(code + " " + msg),
 		}
 	}
 	return resp, nil
@@ -278,7 +295,7 @@ func (c *s3Client) head(ctx context.Context, key string) (int64, string, error) 
 }
 
 // Discard messages that could contain a URL, signed fields or header dumps.
-var sensitiveText = regexp.MustCompile(`(?i)://|[?]|authorization|credential|x-amz-|signature=|signedheaders|cookie|^([a-z0-9]+-)+[a-z0-9]+:|^host:|bearer |[\r\n]`)
+var sensitiveText = regexp.MustCompile(`(?i)://|[?]|authorization|credential|x-amz-|x-api-key|signature=|signedheaders|cookie|(^|[\s"'{\[,;])([a-z0-9]+-)+[a-z0-9]+:\s*|(^|[\s"'{\[,;])host:\s*|bearer |[\r\n]`)
 
 func (c *s3Client) safeText(s string) string {
 	if sensitiveText.MatchString(s) {

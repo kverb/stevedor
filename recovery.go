@@ -22,6 +22,11 @@ func (j job) fileID() int {
 	return -(j.id*2048 + j.slot)
 }
 func (j job) acquire(m manifest) (string, error) {
+	path, _, err := j.acquireMember(m)
+	return path, err
+}
+
+func (j job) acquireMember(m manifest) (string, string, error) {
 	j.contentBytes = m.contentBytes
 	j.volumes = len(m.volumes)
 	var decoded int64
@@ -35,7 +40,7 @@ func (j job) acquire(m manifest) (string, error) {
 			path = volumeName(src, j.slot, m.legacyStem != "")
 		}
 		if e := j.fetchFile(m, path); e != nil {
-			return "", e
+			return "", "", e
 		}
 	}
 	// Complete RAR sets retain their inline verification path. All
@@ -43,7 +48,7 @@ func (j job) acquire(m manifest) (string, error) {
 	if len(j.incomplete) > 0 || j.volumes == 0 && len(m.pars) > 0 {
 		j.progress.update(verifying, 1, 2)
 		if e := j.recover(m); e != nil {
-			return "", e
+			return "", "", e
 		}
 	}
 	if j.volumes > 0 {
@@ -51,37 +56,37 @@ func (j job) acquire(m manifest) (string, error) {
 	}
 	f, e := os.Open(src)
 	if e != nil {
-		return "", e
+		return "", "", e
 	}
 	var sig [4]byte
 	_, e = io.ReadFull(f, sig[:])
 	f.Close()
 	if e != nil {
-		return "", corrupt
+		return "", "", corrupt
 	}
 	if string(sig[:]) == "Rar!" {
 		j.progress.update(verifying, 1, 2)
 		if e = j.stage("extract"); e != nil {
-			return "", e
+			return "", "", e
 		}
 		expected := max(1, len(m.volumes))
-		if path, e := extractNamed(src, "", expected, m.sourceName); e == nil {
+		if path, member, e := extractMember(src, "", expected, m.sourceName); e == nil {
 			j.progress.update(verifying, 1, 1)
-			return path, nil
+			return path, member, nil
 		} else if !errors.Is(e, unsupported) {
-			return "", e
+			return "", "", e
 		}
-		path, err := extractNamed(src, j.dir+"/media", expected, m.sourceName)
+		path, member, err := extractMember(src, j.dir+"/media", expected, m.sourceName)
 		if err == nil {
 			j.progress.update(verifying, 1, 1)
 		}
-		return path, err
+		return path, member, err
 	}
 	if len(m.volumes) > 0 {
-		return "", refused("acquire.volume_signature", m.sourceName, sig[:])
+		return "", "", refused("acquire.volume_signature", m.sourceName, sig[:])
 	}
 	j.progress.update(verifying, 1, 1)
-	return src, nil
+	return src, "", nil
 }
 func (j *job) fetchFile(m manifest, src string) error {
 	f, e := os.OpenFile(src, os.O_RDWR|os.O_CREATE, 0600)
@@ -117,54 +122,59 @@ func extract(src, dst string, expected int) (string, error) {
 }
 
 func extractNamed(src, dst string, expected int, name string) (string, error) {
+	path, _, err := extractMember(src, dst, expected, name)
+	return path, err
+}
+
+func extractMember(src, dst string, expected int, name string) (string, string, error) {
 	r, e := rar.OpenReader(src, rar.MaxDictionarySize(64<<20))
 	if errors.Is(e, rar.ErrArchiveEncrypted) {
-		return "", password
+		return "", "", password
 	}
 	if e != nil {
-		return "", refused("extract.open", name, nil)
+		return "", "", refused("extract.open", name, nil)
 	}
 	defer r.Close()
 	h, e := r.Next()
 	if errors.Is(e, rar.ErrArchiveEncrypted) {
-		return "", password
+		return "", "", password
 	}
 	if e != nil {
-		return "", refused("extract.header", name, nil)
+		return "", "", refused("extract.header", name, nil)
 	}
 	if h.Encrypted || h.HeaderEncrypted {
-		return "", password
+		return "", "", password
 	}
 	if !h.Mode().IsRegular() || h.LinkType != 0 || h.IsDir || strings.ContainsAny(h.Name, "/\\:") || h.Name == ".." || h.UnKnownSize || h.UnPackedSize <= 0 || h.UnPackedSize > 128<<30 {
-		return "", refused("extract.entry", h.Name, nil)
+		return "", "", refused("extract.entry", h.Name, nil)
 	}
 	if dst == "" {
 		if h.Solid || (expected == 1 && h.PackedSize != h.UnPackedSize) {
-			return "", refused("extract.virtual_storage", h.Name, nil)
+			return "", "", refused("extract.virtual_storage", h.Name, nil)
 		}
 		n, e := io.Copy(io.Discard, io.LimitReader(r, h.UnPackedSize+1))
 		if e != nil || n != h.UnPackedSize {
-			return "", corrupt
+			return "", "", corrupt
 		}
 		if _, e = r.Next(); e != io.EOF || len(r.Volumes()) != expected {
-			return "", refused("extract.virtual_volumes", h.Name, nil)
+			return "", "", refused("extract.virtual_volumes", h.Name, nil)
 		}
-		return src, nil
+		return src, h.Name, nil
 	}
 	if e = disk(h.UnPackedSize * 2); e != nil {
-		return "", e
+		return "", "", e
 	}
 	f, e := os.Create(dst + ".tmp")
 	if e != nil {
-		return "", e
+		return "", "", e
 	}
 	n, e := io.Copy(f, io.LimitReader(r, h.UnPackedSize+1))
 	ce := f.Close()
 	if e != nil || ce != nil || n != h.UnPackedSize {
-		return "", corrupt
+		return "", "", corrupt
 	}
 	if _, e = r.Next(); e != io.EOF || len(r.Volumes()) != expected {
-		return "", refused("extract.volumes", h.Name, nil)
+		return "", "", refused("extract.volumes", h.Name, nil)
 	}
-	return dst, os.Rename(dst+".tmp", dst)
+	return dst, h.Name, os.Rename(dst+".tmp", dst)
 }

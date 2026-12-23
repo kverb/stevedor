@@ -167,3 +167,35 @@ func TestArchiveFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractedMemberAttribution(t *testing.T) {
+	fixture(t)
+	c := assign()
+	c.NZB = strings.Replace(largeNZB(1), "test.mkv", "movie.part01.rar", 1)
+	accept(t, c)
+	data := archive("movie.avi", []byte("RIFF1234"), 0)
+	articleServer(t, func(n int) []byte { return post(data, n, 0, len(data)) })
+	if err := next(); !errors.Is(err, unsupported) {
+		t.Fatal(err)
+	}
+	d := recordedFailure(t, "unsupported_format")
+	if d.Name != "movie.avi" || d.Extension != ".avi" || d.FirstBytes != "5249464631323334" {
+		t.Fatalf("expected member attribution, got %+v", d)
+	}
+}
+
+func TestLocalParseFailureIdempotentOnReplay(t *testing.T) {
+	fixture(t)
+	c := assign()
+	c.NZB = strings.Replace(withExtra("second.mkv", 1999), "movie", "first.mkv", 1)
+	for i := range 2 {
+		if _, err := apply(c); err == nil || err.Error() != "ambiguous_media" {
+			t.Fatalf("call %d: expected ambiguous_media, got %v", i+1, err)
+		}
+	}
+	var count int
+	mustRemote(t, db.QueryRow("SELECT count(*) FROM events WHERE job IS NULL AND kind='failure_detail'").Scan(&count))
+	if count != 1 {
+		t.Fatalf("expected 1 jobless failure_detail row on replay, got %d", count)
+	}
+}

@@ -103,9 +103,13 @@ func (j job) run() error {
 	var source string
 	if !cached {
 		j.volumes = len(m.volumes)
-		source, e = j.acquire(m)
+		var member string
+		source, member, e = j.acquireMember(m)
 		if e != nil {
 			return e
+		}
+		if member != "" {
+			j.sourceName = member
 		}
 	}
 	packaging.Lock()

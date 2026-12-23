@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,7 +23,36 @@ var upload = errors.New("upload_failed")
 const maxUploadAttempts = 4
 
 // uploadBackoffBase is overridden in unit tests for fast deterministic retries.
-var uploadBackoffBase = 250 * time.Millisecond
+var uploadBackoffBase = 500 * time.Millisecond
+
+const uploadBackoffCap = 8 * time.Second
+
+func uploadBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	base := uploadBackoffBase
+	for i := 1; i < attempt && base < uploadBackoffCap; i++ {
+		if base > uploadBackoffCap/2 {
+			base = uploadBackoffCap
+			break
+		}
+		base *= 2
+	}
+	if base > uploadBackoffCap {
+		base = uploadBackoffCap
+	}
+	// Apply +/-25% jitter while staying capped at uploadBackoffCap.
+	jitter := base / 4
+	if jitter <= 0 {
+		return base
+	}
+	d := base - jitter + time.Duration(rand.Int63n(int64(2*jitter+1)))
+	if d > uploadBackoffCap {
+		return uploadBackoffCap
+	}
+	return d
+}
 
 func newUploadFailure(file, key string, size int64, attempts int, stage string, err error) error {
 	msg := ""
@@ -53,10 +83,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 }
 
 func configuredS3Client() (*s3Client, bool, error) {
-	endpoint := strings.TrimSuffix(os.Getenv("S3_ENDPOINT"), "/")
-	if endpoint == "" {
+	raw := os.Getenv("S3_ENDPOINT")
+	if raw == "" {
 		return nil, false, nil
 	}
+	endpoint := strings.TrimSuffix(raw, "/")
 	c := &s3Client{
 		endpoint:  endpoint,
 		bucket:    os.Getenv("S3_BUCKET"),
@@ -252,9 +283,12 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		tmp := j.dir + "/building"
 		e = j.packageFile(ctx, src, tmp)
 		if errors.Is(e, unsupported) && strings.HasSuffix(src, ".rar") {
-			path, err := extractNamed(src, j.dir+"/media", max(1, j.volumes), j.sourceName)
+			path, member, err := extractMember(src, j.dir+"/media", max(1, j.volumes), j.sourceName)
 			if err != nil {
 				return "", err
+			}
+			if member != "" {
+				j.sourceName = member
 			}
 			e = j.packageFile(ctx, path, tmp)
 		}
@@ -414,7 +448,7 @@ func putS3(ctx context.Context, c *s3Client, name, key, path, digest string, siz
 		if !isRetryableUploadErr(e) || attempt == maxUploadAttempts {
 			return newUploadFailure(name, key, size, attempt, "put", lastErr)
 		}
-		if se := sleepWithContext(ctx, uploadBackoffBase<<(attempt-1)); se != nil {
+		if se := sleepWithContext(ctx, uploadBackoff(attempt)); se != nil {
 			return newUploadFailure(name, key, size, attempt, "put_backoff", se)
 		}
 	}
@@ -437,7 +471,7 @@ func putS3(ctx context.Context, c *s3Client, name, key, path, digest string, siz
 				return newUploadFailure(name, key, size, putAttempts+attempt-1, "head_verify", headErr)
 			}
 		}
-		if se := sleepWithContext(ctx, uploadBackoffBase<<(attempt-1)); se != nil {
+		if se := sleepWithContext(ctx, uploadBackoff(attempt)); se != nil {
 			return newUploadFailure(name, key, size, putAttempts+attempt-1, "head_backoff", se)
 		}
 	}
