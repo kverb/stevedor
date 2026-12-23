@@ -118,7 +118,9 @@ func (j job) run() error {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if j.active() != nil {
+				// Only cancel on an explicit pause/cancel/complete transition;
+				// a transient SQLite busy/lock error must not abort an active upload.
+				if errors.Is(j.active(), stopped) {
 					cancel()
 					return
 				}

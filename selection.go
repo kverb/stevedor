@@ -85,6 +85,13 @@ func (j job) fail(state string, cause error) error {
 			return e
 		}
 	}
+	var uf *uploadFailure
+	if n == 1 && errors.As(cause, &uf) {
+		detail, _ := json.Marshal(uf.detail)
+		if _, e = tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'upload_detail',?)", j.id, string(detail)); e != nil {
+			return e
+		}
+	}
 	if n == 1 && (errors.Is(cause, unsupported) || cause == password || blocked || outside) {
 		if _, e = tx.Exec(`UPDATE decisions AS d SET rejection='duplicate_payload'
  WHERE d.acquisition=? AND rejection='' AND NOT EXISTS(SELECT 1 FROM jobs WHERE attempt=d.attempt)

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -261,8 +262,12 @@ func testPipeline(t *testing.T, extra string) {
 		}
 	}
 
-	if e = next(); e != upload {
+	if e = next(); !errors.Is(e, upload) {
 		t.Fatal(e)
+	}
+	var uploadDetails int
+	if err := db.QueryRow("SELECT count(*) FROM events WHERE job=1 AND kind='upload_detail'").Scan(&uploadDetails); err != nil || uploadDetails != 1 {
+		t.Fatalf("expected 1 upload_detail event, got count=%d err=%v", uploadDetails, err)
 	}
 	var scratch int64
 	filepath.Walk("scratch", func(_ string, i os.FileInfo, e error) error {

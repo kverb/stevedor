@@ -19,6 +19,74 @@ import (
 var processing = errors.New("media_processing")
 var upload = errors.New("upload_failed")
 
+const maxUploadAttempts = 4
+
+// uploadBackoffBase is overridden in unit tests for fast deterministic retries.
+var uploadBackoffBase = 250 * time.Millisecond
+
+type uploadDetail struct {
+	File     string `json:"file"`
+	Key      string `json:"key"`
+	Size     int64  `json:"size"`
+	Attempts int    `json:"attempts"`
+	Stage    string `json:"stage"`
+	Err      string `json:"err"`
+}
+
+type uploadFailure struct {
+	detail uploadDetail
+}
+
+func (e *uploadFailure) Error() string { return upload.Error() }
+func (e *uploadFailure) Unwrap() error { return upload }
+
+func newUploadFailure(file, key string, size int64, attempts int, stage string, err error) error {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+	}
+	return &uploadFailure{detail: uploadDetail{
+		File:     file,
+		Key:      key,
+		Size:     size,
+		Attempts: attempts,
+		Stage:    stage,
+		Err:      msg,
+	}}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func configuredS3Client() (*s3Client, bool, error) {
+	endpoint := strings.TrimSuffix(os.Getenv("S3_ENDPOINT"), "/")
+	if endpoint == "" {
+		return nil, false, nil
+	}
+	c := &s3Client{
+		endpoint:  endpoint,
+		bucket:    os.Getenv("S3_BUCKET"),
+		accessKey: os.Getenv("S3_KEY"),
+		secretKey: os.Getenv("S3_SECRET"),
+		http:      newS3HTTPClient(),
+	}
+	if !strings.HasPrefix(endpoint, "https://") || c.bucket == "" || c.accessKey == "" || c.secretKey == "" {
+		return nil, true, errors.New("invalid S3 configuration (require https endpoint, bucket, key, secret)")
+	}
+	return c, true, nil
+}
+
 func tool(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = []string{"LC_ALL=C"}
@@ -233,14 +301,23 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 	if e = j.stage("upload"); e != nil {
 		return "", e
 	}
+	s3c, hasS3, s3Err := configuredS3Client()
+	if hasS3 && s3Err != nil {
+		return "", newUploadFailure("", j.prefix, 0, 0, "config", s3Err)
+	}
 	for _, o := range m.Files {
 		if e = j.active(); e != nil {
 			return "", e
 		}
 		name, digest, size := o.Name, o.SHA256, o.Bytes
 		path := out + "/" + name
-		if e = put(ctx, j.prefix+name, path, digest, size); e != nil {
-			return "", upload
+		if hasS3 {
+			e = putS3(ctx, s3c, name, j.prefix+name, path, digest, size)
+		} else {
+			e = putLocal(name, j.prefix+name, path, digest, size)
+		}
+		if e != nil {
+			return "", e
 		}
 		uploaded += size
 		j.progress.update(uploading, uploaded, total)
@@ -250,59 +327,144 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 	}
 	return string(b), nil
 }
-func put(ctx context.Context, key, path, digest string, size int64) error {
+
+func contentTypeForPath(path string) string {
+	ct := map[string]string{
+		".vtt":  "text/vtt",
+		".mp4":  "video/mp4",
+		".m4s":  "video/iso.segment",
+		".json": "application/json",
+		".m3u8": "application/vnd.apple.mpegurl",
+	}[filepath.Ext(path)]
+	if ct == "" {
+		return "application/octet-stream"
+	}
+	return ct
+}
+
+func putLocal(name, key, path, digest string, size int64) error {
 	f, e := os.Open(path)
 	if e != nil {
-		return e
+		return newUploadFailure(name, key, size, 1, "local_open", e)
 	}
 	defer f.Close()
-	endpoint := os.Getenv("S3_ENDPOINT")
-	if endpoint == "" {
-		dst := "objects/" + key
-		if hash, n, e := fileSHA256(dst); e == nil && hash == digest && n == size {
-			return nil
-		}
-		if e = os.MkdirAll(filepath.Dir(dst), 0700); e != nil {
-			return e
-		}
-		tmp, e := os.Create(dst + ".tmp")
-		if e != nil {
-			return e
-		}
-		_, e = io.Copy(tmp, f)
+	dst := "objects/" + key
+	if hash, n, e := fileSHA256(dst); e == nil && hash == digest && n == size {
+		return nil
+	}
+	if e = os.MkdirAll(filepath.Dir(dst), 0700); e != nil {
+		return newUploadFailure(name, key, size, 1, "local_mkdir", e)
+	}
+	tmpPath := dst + ".tmp"
+	tmp, e := os.Create(tmpPath)
+	if e != nil {
+		return newUploadFailure(name, key, size, 1, "local_create", e)
+	}
+	_, e = io.Copy(tmp, f)
+	if e == nil {
+		e = tmp.Sync()
+	}
+	ce := tmp.Close()
+	if e != nil || ce != nil {
+		os.Remove(tmpPath)
 		if e == nil {
-			e = tmp.Sync()
+			e = ce
 		}
-		ce := tmp.Close()
-		if e != nil || ce != nil {
-			return upload
-		}
-		if hash, n, e := fileSHA256(dst + ".tmp"); e != nil || hash != digest || n != size {
-			return upload
-		}
-		return os.Rename(dst+".tmp", dst)
+		return newUploadFailure(name, key, size, 1, "local_write", e)
 	}
-	c := s3Client{strings.TrimSuffix(endpoint, "/"), os.Getenv("S3_BUCKET"), os.Getenv("S3_KEY"), os.Getenv("S3_SECRET"), &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	if !strings.HasPrefix(endpoint, "https://") || c.bucket == "" || c.accessKey == "" || c.secretKey == "" {
-		return upload
+	if hash, n, e := fileSHA256(tmpPath); e != nil || hash != digest || n != size {
+		os.Remove(tmpPath)
+		if e == nil {
+			e = fmt.Errorf("local checksum/size mismatch: got %d bytes sha256=%s, want %d sha256=%s", n, hash, size, digest)
+		}
+		return newUploadFailure(name, key, size, 1, "local_verify", e)
 	}
+	if e = os.Rename(tmpPath, dst); e != nil {
+		os.Remove(tmpPath)
+		return newUploadFailure(name, key, size, 1, "local_rename", e)
+	}
+	return nil
+}
+
+func putS3(ctx context.Context, c *s3Client, name, key, path, digest string, size int64) error {
+	f, e := os.Open(path)
+	if e != nil {
+		return newUploadFailure(name, key, size, 0, "open", e)
+	}
+	defer f.Close()
+
+	// Pre-check HEAD to skip already-committed files on retry/resume.
+	// Any error here (404 or transient) simply falls through to PUT.
 	if n, h, e := c.head(ctx, key); e == nil && n == size && h == digest {
 		return nil
 	}
-	req, e := http.NewRequestWithContext(ctx, "PUT", c.objectURL(key), f)
-	if e != nil {
-		return upload
+
+	ct := contentTypeForPath(path)
+	objURL := c.objectURL(key)
+
+	var lastErr error
+	var putAttempts int
+	for attempt := 1; attempt <= maxUploadAttempts; attempt++ {
+		putAttempts = attempt
+		if _, e := f.Seek(0, io.SeekStart); e != nil {
+			return newUploadFailure(name, key, size, attempt, "seek", e)
+		}
+		req, e := http.NewRequestWithContext(ctx, http.MethodPut, objURL, io.NopCloser(f))
+		if e != nil {
+			return newUploadFailure(name, key, size, attempt, "request", e)
+		}
+		req.ContentLength = size
+		req.Header.Set("Content-Type", ct)
+		c.sign(req, digest, map[string]string{"x-amz-meta-sha256": digest})
+		resp, e := c.do(req)
+		if e == nil {
+			// Drain small response body so the HTTP/1.1 connection can be reused.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			lastErr = nil
+			break
+		}
+		lastErr = e
+		if !isRetryableUploadErr(e) || attempt == maxUploadAttempts {
+			return newUploadFailure(name, key, size, attempt, "put", lastErr)
+		}
+		if se := sleepWithContext(ctx, uploadBackoffBase<<(attempt-1)); se != nil {
+			return newUploadFailure(name, key, size, attempt, "put_backoff", se)
+		}
 	}
-	req.ContentLength = size
-	req.Header.Set("Content-Type", map[string]string{".vtt": "text/vtt", ".mp4": "video/mp4", ".m4s": "video/iso.segment", ".json": "application/json", ".m3u8": "application/vnd.apple.mpegurl"}[filepath.Ext(path)])
-	c.sign(req, digest, map[string]string{"x-amz-meta-sha256": digest})
-	resp, e := c.do(req)
-	if e != nil {
-		return upload
+
+	// Verify with HEAD (retried for transient errors or brief R2 lag).
+	var headErr error
+	for attempt := 1; attempt <= maxUploadAttempts; attempt++ {
+		n, h, e := c.head(ctx, key)
+		if e == nil && n == size && h == digest {
+			return nil
+		}
+		if e != nil {
+			headErr = e
+			if !isRetryableUploadErr(e) || attempt == maxUploadAttempts {
+				return newUploadFailure(name, key, size, putAttempts+attempt-1, "head_verify", headErr)
+			}
+		} else {
+			headErr = fmt.Errorf("head mismatch: got %d bytes sha256=%s, want %d sha256=%s", n, h, size, digest)
+			if attempt == maxUploadAttempts {
+				return newUploadFailure(name, key, size, putAttempts+attempt-1, "head_verify", headErr)
+			}
+		}
+		if se := sleepWithContext(ctx, uploadBackoffBase<<(attempt-1)); se != nil {
+			return newUploadFailure(name, key, size, putAttempts+attempt-1, "head_backoff", se)
+		}
 	}
-	resp.Body.Close()
-	if n, h, e := c.head(ctx, key); e != nil || n != size || h != digest {
-		return upload
+	return newUploadFailure(name, key, size, putAttempts, "head_verify", headErr)
+}
+
+func put(ctx context.Context, key, path, digest string, size int64) error {
+	c, hasS3, err := configuredS3Client()
+	if hasS3 {
+		if err != nil {
+			return newUploadFailure(filepath.Base(path), key, size, 0, "config", err)
+		}
+		return putS3(ctx, c, filepath.Base(path), key, path, digest, size)
 	}
-	return nil
+	return putLocal(filepath.Base(path), key, path, digest, size)
 }

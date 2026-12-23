@@ -5,8 +5,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +16,68 @@ import (
 	"strings"
 	"time"
 )
+
+type s3StatusError struct {
+	method string
+	path   string
+	status int
+	body   string
+}
+
+func (e *s3StatusError) Error() string {
+	return fmt.Sprintf("S3 %s %s -> %d: %s", e.method, e.path, e.status, e.body)
+}
+
+func (e *s3StatusError) retryable() bool {
+	return e.status == http.StatusRequestTimeout || e.status == http.StatusTooManyRequests || e.status >= 500
+}
+
+func isRetryableUploadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var st *s3StatusError
+	if errors.As(err, &st) {
+		return st.retryable()
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return ne.Timeout() || ne.Temporary()
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "use of closed network connection") ||
+		strings.Contains(msg, "tls handshake timeout") ||
+		strings.Contains(msg, "http2: client connection lost")
+}
+
+func newS3HTTPClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var tr *http.Transport
+	if ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{
+		Timeout:   2 * time.Minute,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 type s3Client struct {
 	endpoint  string // https://<account>.r2.cloudflarestorage.com
@@ -156,7 +220,12 @@ func (c *s3Client) do(req *http.Request) (*http.Response, error) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
-		return nil, fmt.Errorf("S3 %s %s -> %d: %s", req.Method, req.URL.Path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, &s3StatusError{
+			method: req.Method,
+			path:   req.URL.Path,
+			status: resp.StatusCode,
+			body:   strings.TrimSpace(string(body)),
+		}
 	}
 	return resp, nil
 }
