@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -15,6 +16,9 @@ import (
 // checksum-verified packet boundaries in a read-only mapping. Keep only this
 // set's metadata and views of its distinct recovery slices for RepairWith.
 type paritySet struct {
+	source      string
+	extras      []mediaFile
+	seven       string
 	legacyStem  string
 	set         *par2.Set
 	detail      parityFailure
@@ -22,6 +26,15 @@ type paritySet struct {
 	volumes     int
 	sawMetadata bool
 	holes       []*downloadFailure
+}
+
+// Some posts protect the video and its NFO, SRR or artwork together.
+// Allow only sidecars actually listed in this NZB. Never use posted paths.
+func (p *paritySet) maxFiles() int {
+	if p.volumes == 0 && p.source != "" {
+		return 1 + min(len(p.extras), 32)
+	}
+	return max(1, p.volumes)
 }
 
 func (p *paritySet) close() {
@@ -83,7 +96,7 @@ func (p *paritySet) load(path string) error {
 		}
 		p.detail.SliceSize = binary.LittleEndian.Uint64(main)
 		p.detail.Files = int(binary.LittleEndian.Uint32(main[8:]))
-		if p.detail.Files < 1 || p.detail.Files > max(1, p.volumes) || len(main) < 12+16*p.detail.Files {
+		if p.detail.Files < 1 || p.detail.Files > p.maxFiles() || len(main) < 12+16*p.detail.Files {
 			return p.reject("file_count")
 		}
 		files = make(map[[16]byte]*packets)
@@ -145,9 +158,30 @@ func (p *paritySet) load(path string) error {
 			return insufficient
 		}
 		name := "source"
+		posted := string(bytes.TrimRight(desc[56:], "\x00"))
+		if p.volumes == 0 && p.detail.Files > 1 {
+			if !strings.EqualFold(posted, p.source) {
+				name = ""
+				for k, f := range p.extras {
+					if strings.EqualFold(posted, f.Name) && metadataFile(posted) && binary.LittleEndian.Uint64(desc[48:]) <= 16<<20 {
+						name = fmt.Sprintf("ignored-%d", k)
+						break
+					}
+				}
+			}
+			if name == "" || names[name] {
+				return p.reject("file_name")
+			}
+		}
 		if p.volumes > 0 {
 			var n int
-			if p.legacyStem != "" {
+			if p.seven != "" {
+				stem, index := sevenVolume(posted)
+				if !strings.EqualFold(stem, p.seven) {
+					return p.reject("file_name")
+				}
+				n = index
+			} else if p.legacyStem != "" {
 				stem, index := classicVolume(string(bytes.TrimRight(desc[56:], "\x00")))
 				if !strings.EqualFold(stem, p.legacyStem) {
 					return p.reject("file_name")
@@ -160,7 +194,7 @@ func (p *paritySet) load(path string) error {
 				}
 				n = int(number(string(match[1])))
 			}
-			name = volumeName("source", n, p.legacyStem != "")
+			name = archivePath("source", n, p.legacyStem != "", p.seven != "")
 			if n < 1 || n > p.volumes || names[name] {
 				return p.reject("file_name")
 			}
@@ -177,6 +211,9 @@ func (p *paritySet) load(path string) error {
 			d.Slices = append(d.Slices, par2.SliceHash{MD5: [16]byte(b), CRC32: binary.LittleEndian.Uint32(b[16:])})
 		}
 		p.set.Files = append(p.set.Files, d)
+	}
+	if p.volumes == 0 && !names["source"] {
+		return p.reject("file_name")
 	}
 	for _, h := range p.holes {
 		if !names[h.detail.File] {

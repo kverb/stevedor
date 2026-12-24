@@ -81,6 +81,18 @@ func (j job) run() error {
 	if e != nil {
 		return e
 	}
+	if e = os.MkdirAll(j.dir, 0700); e != nil {
+		return e
+	}
+	_, cached, e := j.cached()
+	if e != nil {
+		return e
+	}
+	if !cached && len(m.opaque) > 0 {
+		if e = j.resolveVolumes(&m); e != nil {
+			return e
+		}
+	}
 	j.sourceName = m.sourceName
 	if len(m.ignored) > 0 {
 		detail, err := json.Marshal(m.ignored)
@@ -92,13 +104,6 @@ func (j job) run() error {
 			(SELECT 1 FROM events WHERE job=? AND kind='ignored_files')`, j.id, string(detail), j.id); e != nil {
 			return e
 		}
-	}
-	if e = os.MkdirAll(j.dir, 0700); e != nil {
-		return e
-	}
-	_, cached, e := j.cached()
-	if e != nil {
-		return e
 	}
 	var source string
 	if !cached {
@@ -177,6 +182,56 @@ func disk(need int64) error {
 	}
 	return nil
 }
+func (j job) fetchArticle(local *session, a segment) (part, error) {
+	var p part
+	var e error
+	for k := 0; k < 3; k++ {
+		if k > 0 {
+			time.Sleep((200<<k)*time.Millisecond + time.Duration(rand.IntN(100))*time.Millisecond)
+			if e = j.active(); e != nil {
+				break
+			}
+		}
+		s := local
+		if gateway != nil {
+			s, e = gateway.take(j.id)
+			if e != nil {
+				break
+			}
+			if e = j.active(); e != nil {
+				gateway.free <- s
+				break
+			}
+		}
+		s.bytes = 0
+		p, e = s.body(a)
+		var parity int64
+		if j.slot >= 1024 {
+			parity = s.bytes
+		}
+		wire := s.bytes
+		if e != nil {
+			s.close()
+		}
+		if gateway != nil {
+			gateway.free <- s
+		}
+		if _, err := db.Exec(`INSERT INTO counters VALUES(?,?,?,?,?,?) ON CONFLICT(job) DO UPDATE SET
+ wire=wire+excluded.wire,retries=retries+excluded.retries,missing=missing+excluded.missing,
+ corrupt=corrupt+excluded.corrupt,parity_bytes=parity_bytes+excluded.parity_bytes`, j.id, wire, k > 0, e == missing, e == corrupt, parity); err != nil {
+			e = err
+			break
+		}
+
+		if e == nil {
+			break
+		}
+		if e == auth || errors.Is(e, unsupported) {
+			break
+		}
+	}
+	return p, e
+}
 func (j job) transfer(segments []segment, f *os.File, stats *downloadDetail) error {
 	var todo []segment
 	var estimate int64
@@ -232,53 +287,7 @@ func (j job) transfer(segments []segment, f *os.File, stats *downloadDetail) err
 				a := todo[0]
 				todo = todo[1:]
 				mu.Unlock()
-				var p part
-				var e error
-				for k := 0; k < 3; k++ {
-					if k > 0 {
-						time.Sleep((200<<k)*time.Millisecond + time.Duration(rand.IntN(100))*time.Millisecond)
-						if e = j.active(); e != nil {
-							break
-						}
-					}
-					s := &local
-					if gateway != nil {
-						s, e = gateway.take(j.id)
-						if e != nil {
-							break
-						}
-						if e = j.active(); e != nil {
-							gateway.free <- s
-							break
-						}
-					}
-					s.bytes = 0
-					p, e = s.body(a)
-					var parity int64
-					if j.slot >= 1024 {
-						parity = s.bytes
-					}
-					wire := s.bytes
-					if e != nil {
-						s.close()
-					}
-					if gateway != nil {
-						gateway.free <- s
-					}
-					if _, err := db.Exec(`INSERT INTO counters VALUES(?,?,?,?,?,?) ON CONFLICT(job) DO UPDATE SET
- wire=wire+excluded.wire,retries=retries+excluded.retries,missing=missing+excluded.missing,
- corrupt=corrupt+excluded.corrupt,parity_bytes=parity_bytes+excluded.parity_bytes`, j.id, wire, k > 0, e == missing, e == corrupt, parity); err != nil {
-						e = err
-						break
-					}
-
-					if e == nil {
-						break
-					}
-					if e == auth || errors.Is(e, unsupported) {
-						break
-					}
-				}
+				p, e := j.fetchArticle(&local, a)
 				mu.Lock()
 				// Count final article outcomes, not failed attempts. Drain the
 				// payload queue on individual misses so the report is exact.

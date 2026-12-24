@@ -37,7 +37,7 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 		if j.volumes > 0 {
 			j.slot = i + 1
 			m.segments = m.volumes[i]
-			path = volumeName(src, j.slot, m.legacyStem != "")
+			path = archivePath(src, j.slot, m.legacyStem != "", m.seven != "")
 		}
 		if e := j.fetchFile(m, path); e != nil {
 			return "", "", e
@@ -52,7 +52,7 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 		}
 	}
 	if j.volumes > 0 {
-		src = volumeName(src, 1, m.legacyStem != "")
+		src = archivePath(src, 1, m.legacyStem != "", m.seven != "")
 	}
 	f, e := os.Open(src)
 	if e != nil {
@@ -63,6 +63,12 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 	f.Close()
 	if e != nil {
 		return "", "", corrupt
+	}
+	if m.seven != "" {
+		if e = j.stage("extract"); e != nil {
+			return "", "", e
+		}
+		return extractSeven(src, j.dir+"/media", j.volumes)
 	}
 	if string(sig[:]) == "Rar!" {
 		j.progress.update(verifying, 1, 2)

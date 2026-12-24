@@ -75,7 +75,7 @@ func (j job) recover(m manifest) error {
 			return e
 		}
 	}
-	p := paritySet{legacyStem: m.legacyStem, volumes: len(m.volumes), holes: holes}
+	p := paritySet{source: m.sourceName, extras: m.ignored, seven: m.seven, legacyStem: m.legacyStem, volumes: len(m.volumes), holes: holes}
 	e := p.verifyAndRecover(j.dir, m, func(i int, remaining *int64) (string, int64, error) {
 		j.slot = 1024 + i
 		j.parityRemaining = remaining
@@ -188,7 +188,7 @@ func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) 
 // solver slot. A partial final slice still needs one full recovery packet.
 func (p *paritySet) inspect(dir string) (int, error) {
 	s := p.set
-	if len(s.Files) < 1 || len(s.Files) > max(1, p.volumes) {
+	if len(s.Files) < 1 || len(s.Files) > p.maxFiles() {
 		return 0, p.reject("file_count")
 	}
 	if s.SliceSize == 0 || s.SliceSize%4 != 0 {
@@ -196,13 +196,15 @@ func (p *paritySet) inspect(dir string) (int, error) {
 	}
 	var total int64
 	for _, d := range s.Files {
-		if p.volumes == 0 {
+		if p.volumes == 0 && len(s.Files) == 1 {
 			d.Name = "source"
 		}
 		if d.Size == 0 || d.Size > 256<<30 {
 			return 0, p.reject("file_size")
 		}
-		total += int64(d.Size)
+		if p.volumes > 0 || d.Name == "source" {
+			total += int64(d.Size)
+		}
 		if len(d.Slices) > maxSourceSlices || uint64(len(d.Slices)) != 1+(d.Size-1)/s.SliceSize {
 			return 0, p.reject("slice_count")
 		}
@@ -296,6 +298,11 @@ func (p *paritySet) restore(dir string) error {
 
 func (p *paritySet) matchesAll(dir string) (bool, error) {
 	for _, d := range p.set.Files {
+		// A complete media digest is enough. When damaged, retain every
+		// descriptor in Main order so parity slice offsets remain correct.
+		if p.volumes == 0 && len(p.extras) > 0 && d.Name != "source" {
+			continue
+		}
 		if ok, e := matchesSource(dir, d); e != nil || !ok {
 			return false, e
 		}

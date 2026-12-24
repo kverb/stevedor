@@ -33,6 +33,8 @@ type mediaFile struct {
 }
 
 type manifest struct {
+	seven          string
+	opaque         []mediaFile
 	sourceName     string
 	legacyStem     string
 	ignored        []mediaFile
@@ -42,6 +44,9 @@ type manifest struct {
 	volumes, pars  [][]segment
 	digest, parity string
 }
+
+// A 4 MiB decoded article expands on the wire due to yEnc escaping.
+const maxWireArticle = 5 << 20
 
 var invalid = errors.New("invalid_nzb")
 var corrupt = errors.New("integrity_failure")
@@ -145,7 +150,7 @@ func parse(s string) (m manifest, e error) {
 		}
 		for i, p := range file.Parts {
 			id := strings.TrimSpace(p.ID)
-			if len(id) > 480 || strings.Count(id, "@") != 1 || strings.HasPrefix(id, "@") || strings.HasSuffix(id, "@") || p.Number <= 0 || seen[p.Number] || p.Bytes <= 0 || p.Bytes > 4<<20 {
+			if len(id) > 480 || strings.Count(id, "@") != 1 || strings.HasPrefix(id, "@") || strings.HasSuffix(id, "@") || p.Number <= 0 || seen[p.Number] || p.Bytes <= 0 || p.Bytes > maxWireArticle {
 				return m, invalid
 			}
 			for _, c := range id {
@@ -197,10 +202,26 @@ func parse(s string) (m manifest, e error) {
 	if len(payload) == 0 || len(payload) > 100000 {
 		return m, invalid
 	}
-	if len(vols) > 0 || m.legacyStem != "" {
+	m.digest = fingerprint(payload)
+	m.parity = fingerprint(parity)
+	if len(vols) == 0 && m.legacyStem == "" {
+		if err := m.splitSeven(files); err != nil {
+			return m, err
+		}
+	}
+	if m.seven != "" {
+		return m, nil
+	}
+	if m.canResolve(files, vols) {
+		if len(vols) == 1 {
+			files = append(files, mediaFile{m.sourceName, m.contentBytes, vols[1]})
+		}
+		m.opaque = files
+	} else if len(vols) > 0 || m.legacyStem != "" {
 		if len(vols) > 0 && m.legacyStem != "" {
 			return m, refused("parse.mixed_volumes", classicName, nil)
 		}
+		var extras []mediaFile
 		for _, f := range files {
 			if stem, n := classicVolume(f.Name); n != 0 && strings.EqualFold(stem, m.legacyStem) {
 				if vols[n] != nil {
@@ -213,8 +234,13 @@ func parse(s string) (m manifest, e error) {
 				m.contentBytes += f.Bytes
 				continue
 			}
+			extras = append(extras, f)
+		}
+		for _, f := range extras {
 			name := strings.ToLower(f.Name)
-			if !strings.HasSuffix(name, ".nfo") && !strings.HasSuffix(name, ".sfv") {
+			smallExtra := f.Bytes < m.contentBytes/10 && (strings.HasSuffix(name, ".subs.rar") ||
+				subordinate.MatchString(name) && sampleVideo.MatchString(name))
+			if !metadataFile(name) && !smallExtra {
 				return m, refused("parse.archive_extra", f.Name, nil)
 			}
 			f.parts = nil
@@ -229,8 +255,6 @@ func parse(s string) (m manifest, e error) {
 	} else if e = m.selectFeature(files); e != nil {
 		return m, e
 	}
-	m.digest = fingerprint(payload)
-	m.parity = fingerprint(parity)
 	return m, nil
 }
 
@@ -405,11 +429,11 @@ func (s *session) body(a segment) (part, error) {
 	if e := s.status(222); e != nil {
 		return zero, e
 	}
-	raw, e := io.ReadAll(io.LimitReader(s.tp.DotReader(), 4<<20+1))
+	raw, e := io.ReadAll(io.LimitReader(s.tp.DotReader(), maxWireArticle+1))
 	if e != nil {
 		return zero, transient
 	}
-	if len(raw) > 4<<20 {
+	if len(raw) > maxWireArticle {
 		return zero, corrupt
 	}
 	return decode(raw, a.Number)
