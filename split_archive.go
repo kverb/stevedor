@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -86,6 +87,43 @@ func archivePath(base string, n int, classic, seven bool) string {
 	return volumeName(base, n, classic)
 }
 
+// Release folders often include screenshots and an NFO. Only open the
+// feature, and bound the data a solid archive could require skipping.
+func sevenFeature(files []*sevenzip.File) (*sevenzip.File, error) {
+	var feature *sevenzip.File
+	var metadata uint64
+	for _, f := range files {
+		name := strings.TrimSuffix(f.Name, "/")
+		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\:\x00") {
+			return nil, refused("7z.path", f.Name, nil)
+		}
+		if f.Mode().IsDir() && f.UncompressedSize == 0 {
+			continue
+		}
+		if !f.Mode().IsRegular() || f.UncompressedSize > 128<<30 {
+			return nil, refused("7z.member", f.Name, nil)
+		}
+		if metadataFile(name) {
+			metadata += f.UncompressedSize
+			if metadata > 64<<20 {
+				return nil, refused("7z.metadata", f.Name, nil)
+			}
+			continue
+		}
+		if feature != nil {
+			return nil, refused("7z.multiple_features", f.Name, nil)
+		}
+		if f.UncompressedSize == 0 || f.CRC32 == 0 {
+			return nil, refused("7z.member", f.Name, nil)
+		}
+		feature = f
+	}
+	if feature == nil {
+		return nil, refused("7z.no_feature", "", nil)
+	}
+	return feature, nil
+}
+
 // Only a single regular feature may be extracted. No member path is used
 // for output, and no partial file can become the packaging input.
 func extractSeven(src, dst string, expected int) (string, string, error) {
@@ -94,12 +132,12 @@ func extractSeven(src, dst string, expected int) (string, string, error) {
 		return "", "", sevenError(e)
 	}
 	defer r.Close()
-	if len(r.Volumes()) != expected || len(r.File) != 1 {
-		return "", "", refused("7z.layout", filepath.Base(src), nil)
+	if len(r.Volumes()) != expected {
+		return "", "", refused("7z.volumes", filepath.Base(src), nil)
 	}
-	f := r.File[0]
-	if !f.Mode().IsRegular() || strings.ContainsAny(f.Name, "/\\:") || f.Name == ".." || f.UncompressedSize == 0 || f.UncompressedSize > 128<<30 || f.CRC32 == 0 {
-		return "", "", refused("7z.member", f.Name, nil)
+	f, e := sevenFeature(r.File)
+	if e != nil {
+		return "", "", e
 	}
 	size := int64(f.UncompressedSize)
 	if e = disk(size * 2); e != nil {
@@ -127,7 +165,7 @@ func extractSeven(src, dst string, expected int) (string, string, error) {
 	if n != size || h.Sum32() != f.CRC32 {
 		return "", "", corrupt
 	}
-	return dst, f.Name, os.Rename(dst+".tmp", dst)
+	return dst, filepath.Base(f.Name), os.Rename(dst+".tmp", dst)
 }
 
 func sevenError(err error) error {

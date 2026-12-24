@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
-	"github.com/joamag/parchive-go/par2"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/bodgit/sevenzip"
+	"github.com/joamag/parchive-go/par2"
 )
 
 func recentNZB(names ...string) string {
@@ -173,5 +175,43 @@ func TestRecentHiddenIndex(t *testing.T) {
 	}
 	if len(m.pars) != 1 || len(m.volumes) != 2 || m.volumes[0][0].ID != "article-1@fixture" {
 		t.Fatal(m.volumes)
+	}
+}
+
+func TestSevenReleaseFolder(t *testing.T) {
+	fixture(t)
+	// Solid archive generated with 7za: Show/clip.mkv (splitMedia),
+	// Show/clip.nfo, and three JPGs in Show/Screens/.
+	data, e := base64.StdEncoding.DecodeString("N3q8ryccAATpvscXvAAAAAAAAAAiAAAAAAAAAD5iYA/gACcAI10AOZjKqvtrC45xxaInA8R/S2Jf8jrESw/0MkQmnCSPTHLDAAAAAACBMweuD9C1KPyfP0dBBA9xDP0eixTlmMB2Jx0by2GRiEB1a2xb/TagJSMPcrdDrU5dkqxzCVGf8zNa6aRjKqDN68q8fAzQOk712i3wkrLScbbYjB7Bq0qDKq1a4VaSgu1EftNVFNvXGchLVf2Zk2XDPkpqP1+Bw05E58/Ft2QUJiVQ69eiEsYnnvoFzAAAABcGKwEJgJEABwsBAAEjAwEBBV0AEAAADIEyCgFAM3R0AAA=")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := range 4 {
+		if e = os.WriteFile(archivePath("source", i+1, false, true), data[i*len(data)/4:(i+1)*len(data)/4], 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	src := "source.7z.001"
+	dst, name, e := extractSeven(src, "media", 4)
+	if e != nil || name != "clip.mkv" {
+		t.Fatal(name, e)
+	}
+	got, e := os.ReadFile(dst)
+	if e != nil || string(got) != splitMedia {
+		t.Fatal(got, e)
+	}
+	if _, e = os.Stat("Show"); !os.IsNotExist(e) {
+		t.Fatal("wrote member paths")
+	}
+	r, e := sevenzip.OpenReader(src)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	for _, extra := range []string{"Show/other.mkv", "../image.jpg", "/file.nfo", "Show\\image.jpg", "Show/file.exe"} {
+		f := &sevenzip.File{FileHeader: sevenzip.FileHeader{Name: extra, UncompressedSize: 1, CRC32: 1}}
+		if _, e = sevenFeature(append(r.File, f)); e == nil {
+			t.Fatal("accepted", extra)
+		}
 	}
 }
