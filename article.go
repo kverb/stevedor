@@ -282,7 +282,20 @@ func number(s string) int64 {
 func decode(raw []byte, num int) (p part, err error) {
 	p.whole = -1
 	scan := bufio.NewScanner(bytes.NewReader(raw))
-	if !scan.Scan() || !strings.HasPrefix(scan.Text(), "=ybegin ") {
+	// Some posters include a blank line before the yEnc envelope.
+	// Never skip arbitrary preambles or whitespace inside the body.
+	for blanks := 0; ; blanks++ {
+		if !scan.Scan() {
+			return p, corrupt
+		}
+		if len(scan.Bytes()) != 0 {
+			break
+		}
+		if blanks == 4 {
+			return p, corrupt
+		}
+	}
+	if !strings.HasPrefix(scan.Text(), "=ybegin ") {
 		return p, corrupt
 	}
 	head, name, ok := strings.Cut(scan.Text(), " name=")

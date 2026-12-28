@@ -453,3 +453,22 @@ func TestFeatureSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeBlankPrefix(t *testing.T) {
+	data := []byte("payload")
+	raw := post(data, 1, 0, len(data))
+	for prefix, valid := range map[string]bool{"\n": true, "\r\n\r\n": true, "\n\n\n\n": true, "\n\n\n\n\n": false, "\ntext\n": false, " \n": false} {
+		p, err := decode(append([]byte(prefix), raw...), 1)
+		if valid {
+			if err != nil || !bytes.Equal(p.data, data) {
+				t.Fatal(prefix, err)
+			}
+		} else if err == nil {
+			t.Errorf("accepted prefix %q", prefix)
+		}
+	}
+	bad := bytes.Replace(raw, []byte("pcrc32="), []byte("pcrc32=f"), 1)
+	if _, err := decode(append([]byte("\n"), bad...), 1); err == nil {
+		t.Fatal("accepted bad CRC")
+	}
+}
