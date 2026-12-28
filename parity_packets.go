@@ -16,6 +16,8 @@ import (
 // checksum-verified packet boundaries in a read-only mapping. Keep only this
 // set's metadata and views of its distinct recovery slices for RepairWith.
 type paritySet struct {
+	rawStem     string
+	joined      bool
 	source      string
 	extras      []mediaFile
 	seven       string
@@ -173,7 +175,20 @@ func (p *paritySet) load(path string) error {
 				return p.reject("file_name")
 			}
 		}
-		if p.volumes > 0 {
+		if p.rawStem != "" {
+			if p.detail.Files == 1 && strings.EqualFold(posted, p.rawStem) {
+				p.joined = true
+			} else {
+				stem, n := rawVolume(posted)
+				if p.detail.Files != p.volumes || !strings.EqualFold(stem, p.rawStem) || n < 1 || n > p.volumes {
+					return p.reject("file_name")
+				}
+				name = rawPath("source", n)
+				if names[name] {
+					return p.reject("file_name")
+				}
+			}
+		} else if p.volumes > 0 {
 			var n int
 			if p.seven != "" {
 				stem, index := sevenVolume(posted)
@@ -216,7 +231,7 @@ func (p *paritySet) load(path string) error {
 		return p.reject("file_name")
 	}
 	for _, h := range p.holes {
-		if !names[h.detail.File] {
+		if !p.joined && !names[h.detail.File] {
 			return h
 		}
 	}

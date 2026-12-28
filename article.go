@@ -33,6 +33,7 @@ type mediaFile struct {
 }
 
 type manifest struct {
+	rawStem        string
 	seven          string
 	opaque         []mediaFile
 	sourceName     string
@@ -205,6 +206,9 @@ func parse(s string) (m manifest, e error) {
 	m.digest = fingerprint(payload)
 	m.parity = fingerprint(parity)
 	if len(vols) == 0 && m.legacyStem == "" {
+		if err := m.splitMKV(files); err != nil || m.rawStem != "" {
+			return m, err
+		}
 		if err := m.splitSeven(files); err != nil {
 			return m, err
 		}

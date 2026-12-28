@@ -37,7 +37,11 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 		if j.volumes > 0 {
 			j.slot = i + 1
 			m.segments = m.volumes[i]
-			path = archivePath(src, j.slot, m.legacyStem != "", m.seven != "")
+			if m.rawStem != "" {
+				path = rawPath(src, j.slot)
+			} else {
+				path = archivePath(src, j.slot, m.legacyStem != "", m.seven != "")
+			}
 		}
 		if e := j.fetchFile(m, path); e != nil {
 			return "", "", e
@@ -45,13 +49,18 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 	}
 	// Complete RAR sets retain their inline verification path. All
 	// protected volumes must be present before solving a damaged set.
-	if len(j.incomplete) > 0 || j.volumes == 0 && len(m.pars) > 0 {
+	if len(j.incomplete) > 0 || (j.volumes == 0 || m.rawStem != "") && len(m.pars) > 0 {
 		j.progress.update(verifying, 1, 2)
 		if e := j.recover(m); e != nil {
 			return "", "", e
 		}
 	}
-	if j.volumes > 0 {
+	if m.rawStem != "" && len(m.pars) == 0 {
+		if e := joinMKV(src, j.volumes, 0); e != nil {
+			return "", "", e
+		}
+	}
+	if j.volumes > 0 && m.rawStem == "" {
 		src = archivePath(src, 1, m.legacyStem != "", m.seven != "")
 	}
 	f, e := os.Open(src)
@@ -63,6 +72,13 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 	f.Close()
 	if e != nil {
 		return "", "", corrupt
+	}
+	if m.rawStem != "" {
+		if mediaFormat(sig[:]) != "mkv" {
+			return "", "", refused("acquire.raw_signature", m.rawStem, sig[:])
+		}
+		j.progress.update(verifying, 1, 1)
+		return src, m.rawStem, nil
 	}
 	if m.seven != "" {
 		if e = j.stage("extract"); e != nil {

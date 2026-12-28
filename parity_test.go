@@ -18,7 +18,9 @@ func seedPostedFile(t *testing.T, slot int, name string, data []byte) string {
 	t.Helper()
 	j := job{id: 1, slot: slot}
 	path := "scratch/1/source"
-	if slot != 0 {
+	if slot > 0 && slot < 1024 {
+		path = rawPath(path, slot)
+	} else if slot != 0 {
 		path = fmt.Sprintf("scratch/1/%d.par2", slot-1024)
 	}
 	f, e := os.Create(path)

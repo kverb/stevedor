@@ -10,6 +10,7 @@ One client takes a release from the first article to the final playlist. SQLite 
 
 - **Download** over verified TLS, decode yEnc and check CRCs and byte coverage. Missing or corrupt articles leave zero-filled gaps for PAR2 to repair.
 - **Verify and repair** a single source or damaged split RAR volumes against PAR2 metadata. Every incomplete file must match its whole-file PAR2 digest before extraction or packaging. Stevedor fetches extra recovery volumes only as needed, smallest first.
+- **Reassemble raw Matroska splits** such as `film.mkv.001` through `film.mkv.028`. Require one contiguous sequence starting at 001, with equal piece sizes except for a possibly shorter final piece. Verify and repair using the PAR2 index, which can describe the pieces or the joined file. Each piece retains independent article checkpoints.
 - **Extract** one regular media file from an unencrypted RAR or split 7-Zip archive, or process a directly posted MKV or MP4. For scrambled archive names the agent can use PAR2 file sizes and first-16-KiB checksums to identify a complete sequence. Missing or conflicting evidence stops the job.
 - **Package** one video track (H.264, HEVC or AV1) and one audio track (AAC, AC-3, E-AC-3, DTS or TrueHD) by stream copy. CMAF HLS segments target six seconds. SubRip, ASS, mov_text and WebVTT subtitles become WebVTT sidecars.
 - **Check and seal** the package. Stevedor probes the finished playlist with ffprobe, checks both codecs and the video sample tag, then uploads the package and verifies object sizes and SHA-256 metadata.

@@ -75,7 +75,7 @@ func (j job) recover(m manifest) error {
 			return e
 		}
 	}
-	p := paritySet{source: m.sourceName, extras: m.ignored, seven: m.seven, legacyStem: m.legacyStem, volumes: len(m.volumes), holes: holes}
+	p := paritySet{rawStem: m.rawStem, source: m.sourceName, extras: m.ignored, seven: m.seven, legacyStem: m.legacyStem, volumes: len(m.volumes), holes: holes}
 	e := p.verifyAndRecover(j.dir, m, func(i int, remaining *int64) (string, int64, error) {
 		j.slot = 1024 + i
 		j.parityRemaining = remaining
@@ -92,6 +92,9 @@ func (j job) recover(m manifest) error {
 		}
 		return path, st.Size(), e
 	})
+	if e == nil && m.rawStem != "" && !p.joined {
+		e = joinMKV(j.dir+"/source", len(m.volumes), 0)
+	}
 	if len(holes) == 0 {
 		return e
 	}
@@ -207,6 +210,11 @@ func (p *paritySet) inspect(dir string) (int, error) {
 		}
 		if len(d.Slices) > maxSourceSlices || uint64(len(d.Slices)) != 1+(d.Size-1)/s.SliceSize {
 			return 0, p.reject("slice_count")
+		}
+	}
+	if p.joined {
+		if err := joinMKV(dir+"/source", p.volumes, total); err != nil {
+			return 0, err
 		}
 	}
 	p.detail.Budget = min(total, maxParityBytes)
