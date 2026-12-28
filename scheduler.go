@@ -89,13 +89,14 @@ func pick(running map[int]bool, origin string) (job, error) {
 	for id := range running {
 		skip = append(skip, fmt.Sprint(id))
 	}
-	q := `SELECT id,generation,attempt,acquisition,nzb,EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id)
+	q := `SELECT id,generation,attempt,acquisition,nzb,EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id),
+ coalesce((SELECT original_language FROM rutter_attempts WHERE job=jobs.id),'')
  FROM jobs WHERE state NOT IN ('complete','cancelled','failed','paused','committing')
  AND NOT EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id AND (origin<>? OR phase<>'active'))`
 	if len(skip) > 0 {
 		q += " AND id NOT IN (" + strings.Join(skip, ",") + ")"
 	}
-	e := db.QueryRow(q+" ORDER BY state='waiting',priority DESC,id LIMIT 1", origin).Scan(&j.id, &j.gen, &j.attempt, &j.acq, &j.nzb, &j.remote)
+	e := db.QueryRow(q+" ORDER BY state='waiting',priority DESC,id LIMIT 1", origin).Scan(&j.id, &j.gen, &j.attempt, &j.acq, &j.nzb, &j.remote, &j.originalLanguage)
 	if e == nil && j.remote {
 		v, _ := liveProgress.LoadOrStore(j.attempt, &attemptProgress{})
 		j.progress = v.(*attemptProgress)

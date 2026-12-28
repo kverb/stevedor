@@ -39,7 +39,7 @@ func remoteFixture(t *testing.T, h http.Handler) *rutterClient {
 	return r
 }
 func workerFixture(xml string) *simulatedWorker {
-	return &simulatedWorker{token: "fixture", offer: assignment{attemptKey{"opaque/id", 7}, 42, "fixture.nzb", xml}}
+	return &simulatedWorker{token: "fixture", offer: assignment{attemptKey{"opaque/id", 7}, 42, "fixture.nzb", xml, "ja"}}
 }
 func remoteCheck(t *testing.T, q, want string) {
 	t.Helper()
@@ -103,6 +103,9 @@ func TestRutterLoop(t *testing.T) {
 	}
 	j, e := pick(nil, r.origin)
 	mustRemote(t, e)
+	if j.originalLanguage != "ja" {
+		t.Fatal("lost original language on restart", j.originalLanguage)
+	}
 	mustRemote(t, j.stage("download"))
 	mustRemote(t, r.sync())
 	j.progress.update(downloading, 43, 100)
@@ -484,4 +487,15 @@ func TestProgressMeasurements(t *testing.T) {
 	if got := p.sample(packagingStage, 1); got == nil || *got != 40 {
 		t.Fatal(got)
 	}
+}
+
+func TestLanguageUpgrade(t *testing.T) {
+	fixture(t)
+	_, err := db.Exec("ALTER TABLE rutter_attempts DROP COLUMN original_language")
+	mustRemote(t, err)
+	_, err = db.Exec("INSERT INTO rutter_attempts(origin,attempt,generation,request_id,nzb) VALUES ('fixture','claimed',1,42,'payload')")
+	mustRemote(t, err)
+	mustRemote(t, db.Close())
+	mustRemote(t, open())
+	remoteCheck(t, "SELECT nzb||original_language FROM rutter_attempts", "payload")
 }

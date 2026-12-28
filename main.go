@@ -47,7 +47,17 @@ func open() error {
 		return err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(schema + "\n" + remoteSchema)
+	if _, err = db.Exec(schema + "\n" + remoteSchema); err != nil {
+		return err
+	}
+	// Existing agents retain their queue and outstanding assignments.
+	var hasLanguage bool
+	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('rutter_attempts') WHERE name='original_language')").Scan(&hasLanguage); err != nil {
+		return err
+	}
+	if !hasLanguage {
+		_, err = db.Exec("ALTER TABLE rutter_attempts ADD COLUMN original_language TEXT NOT NULL DEFAULT ''")
+	}
 	return err
 }
 func apply(c command) (string, error) {

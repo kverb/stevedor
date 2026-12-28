@@ -26,7 +26,7 @@ type job struct {
 	slot                           int
 	id, gen                        int
 	attempt, acq, nzb, dir, prefix string
-	sourceName                     string
+	sourceName, originalLanguage   string
 }
 
 var stopped = errors.New("control_stop")

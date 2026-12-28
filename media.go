@@ -166,7 +166,7 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	if e != nil || !(duration > 0 && duration <= 86400) {
 		return processing
 	}
-	plan, e := selectStreams(probe.Streams)
+	plan, e := selectForLanguage(probe.Streams, j.originalLanguage)
 	if e != nil {
 		return e
 	}

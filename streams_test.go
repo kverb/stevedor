@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -356,5 +357,57 @@ func TestMuxDiagnostic(t *testing.T) {
 	failure, ok := err.(*codecFailure)
 	if !ok || !reflect.DeepEqual(failure.found, []string{"flac"}) {
 		t.Fatalf("expected FLAC source in codec detail, got %+v", err)
+	}
+}
+
+func TestOriginalAudio(t *testing.T) {
+	var s []sourceStream
+	if err := json.Unmarshal([]byte(`[
+ {"index":0,"codec_type":"video","codec_name":"hevc"},
+ {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"language":"ita"},"disposition":{"default":1}},
+ {"index":2,"codec_type":"audio","codec_name":"aac","tags":{"language":"eng"}},
+ {"index":3,"codec_type":"audio","codec_name":"flac","tags":{"language":"jpn"}}
+ ]`), &s); err != nil {
+		t.Fatal(err)
+	}
+	pick := func(lang string, want int) {
+		t.Helper()
+		p, e := selectForLanguage(s, lang)
+		if e != nil || p.Kept[1].Index != want {
+			t.Fatal(lang, want, p, e)
+		}
+	}
+	pick("en", 2)
+	pick("it", 1)
+	pick("ja-JP", 3)
+	pick("", 1)
+	pick("und", 1)
+	s[2].Tags.Title = "English Audio Description"
+	pick("en", 1)
+	s[2].Tags.Title = "Director Commentary"
+	pick("en", 1)
+	s[2].Tags.Title = ""
+	s[2].Disposition.VisualImpaired = 1
+	pick("en", 1)
+	s[2].Disposition.VisualImpaired = 0
+	s[3].Disposition.Original = 1
+	pick("", 3)
+	pick("en", 2)
+}
+
+func TestLanguagePackaging(t *testing.T) {
+	fixture(t)
+	makeMedia(t, "libx264", "aac", "", false, false, true)
+	// The default Italian track uses 48 kHz, English uses 44.1 kHz.
+	out, err := exec.Command("ffmpeg", "-v", "error", "-i", "sample.mkv", "-map", "0", "-c", "copy", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=ita", "dual.mkv").CombinedOutput()
+	if err != nil {
+		t.Fatal(err, string(out))
+	}
+	if err = (job{originalLanguage: "en"}).packageFile(t.Context(), "dual.mkv", "built"); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=sample_rate", "-of", "csv=p=0", "built/playlist.m3u8").Output()
+	if err != nil || !bytes.Contains(out, []byte("44100")) || bytes.Contains(out, []byte("48000")) {
+		t.Fatal(err, string(out))
 	}
 }

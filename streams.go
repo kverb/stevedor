@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"golang.org/x/text/language"
 )
 
 type sourceStream struct {
@@ -12,11 +14,15 @@ type sourceStream struct {
 	Type        string `json:"codec_type"`
 	Codec       string `json:"codec_name"`
 	Disposition struct {
-		Default  int `json:"default"`
-		Attached int `json:"attached_pic"`
+		Default        int `json:"default"`
+		Attached       int `json:"attached_pic"`
+		Original       int `json:"original"`
+		Comment        int `json:"comment"`
+		VisualImpaired int `json:"visual_impaired"`
+		Descriptions   int `json:"descriptions"`
 	}
 	Duration string `json:"duration"`
-	Tags     struct{ Language, Duration string }
+	Tags     struct{ Language, Duration, Title string }
 }
 
 var videoTags = map[string]string{"h264": "avc1", "hevc": "hvc1", "av1": "av01"}
@@ -62,9 +68,57 @@ func sidecarName(lang string, index int) string {
 }
 
 func selectStreams(streams []sourceStream) (streamPlan, error) {
+	return selectForLanguage(streams, "")
+}
+
+var alternateAudio = regexp.MustCompile(`(?i)\b(commentary|audio[ ._-]*description|descriptive[ ._-]*audio)\b`)
+
+func audioLanguage(tag string) string {
+	if len(tag) > 63 {
+		return ""
+	}
+	lang, err := language.Parse(strings.TrimSpace(tag))
+	if err != nil {
+		return ""
+	}
+	base, _, _ := lang.Raw()
+	if base.String() == "und" {
+		return ""
+	}
+	return base.String()
+}
+
+func (s sourceStream) alternateAudio() bool {
+	d := s.Disposition
+	return d.Comment != 0 || d.VisualImpaired != 0 || d.Descriptions != 0 || alternateAudio.MatchString(s.Tags.Title)
+}
+
+// Prefer an ordinary soundtrack, then title language, original disposition,
+// copyable codec and finally the default flag. Preserve order on ties.
+func betterAudio(a, b sourceStream, original string) bool {
+	if a.alternateAudio() != b.alternateAudio() {
+		return !a.alternateAudio()
+	}
+	if original != "" {
+		matchesA, matchesB := audioLanguage(a.Tags.Language) == original, audioLanguage(b.Tags.Language) == original
+		if matchesA != matchesB {
+			return matchesA
+		}
+	}
+	if a.Disposition.Original != b.Disposition.Original {
+		return a.Disposition.Original != 0
+	}
+	if (a.Codec == "flac") != (b.Codec == "flac") {
+		return a.Codec != "flac"
+	}
+	return a.Disposition.Default != 0 && b.Disposition.Default == 0
+}
+
+func selectForLanguage(streams []sourceStream, original string) (streamPlan, error) {
+	original = audioLanguage(original)
 	plan := streamPlan{[]track{}, []track{}, []track{}}
 	for _, role := range []string{"video", "audio"} {
-		chosen, flac := -1, -1
+		chosen := -1
 		found := []string{}
 		for i, s := range streams {
 			if s.Type != role {
@@ -75,31 +129,23 @@ func selectStreams(streams []sourceStream) (streamPlan, error) {
 				chosen = i
 				break
 			}
-			// Even a default FLAC track is a fallback to any copyable audio.
-			if role == "audio" && s.Codec == "flac" {
-				if flac < 0 || (s.Disposition.Default != 0 && streams[flac].Disposition.Default == 0) {
-					flac = i
-				}
+			if role == "audio" && (s.Codec == "flac" || slices.Contains(copyAudioCodecs, s.Codec)) && (chosen < 0 || betterAudio(s, streams[chosen], original)) {
+				chosen = i
 			}
-			if role == "audio" && slices.Contains(copyAudioCodecs, s.Codec) {
-				if chosen < 0 {
-					chosen = i
-				}
-				if s.Disposition.Default != 0 {
-					chosen = i
-					break
-				}
-			}
-		}
-		if chosen < 0 && flac >= 0 {
-			plan.Kept = append(plan.Kept, track{Index: streams[flac].Index, Codec: "aac", SourceCodec: "flac", Role: role})
-			continue
 		}
 		if chosen < 0 {
 			return plan, &codecFailure{role, found}
 		}
 		s := streams[chosen]
-		plan.Kept = append(plan.Kept, track{Index: s.Index, Codec: s.Codec, Role: role})
+		t := track{Index: s.Index, Codec: s.Codec, Role: role}
+		if role == "audio" {
+			t.Language = audioLanguage(s.Tags.Language)
+			if s.Codec == "flac" {
+				t.SourceCodec = "flac"
+				t.Codec = "aac"
+			}
+		}
+		plan.Kept = append(plan.Kept, t)
 	}
 	for _, s := range streams {
 		if s.Index == plan.Kept[0].Index || s.Index == plan.Kept[1].Index {
