@@ -81,6 +81,9 @@ func orderedRAR(base string, count int, classic bool) (string, error) {
 	for i := range count {
 		path := volumeName(base, i+1, classic)
 		index, ok, err := rar5Index(path)
+		if err == corrupt {
+			return "", &failureDetail{cause: corrupt, Site: "extract.rar5_header", Volume: i + 1}
+		}
 		if err != nil {
 			return "", err
 		}
@@ -88,10 +91,10 @@ func orderedRAR(base string, count int, classic bool) (string, error) {
 			if i == 0 {
 				return first, nil
 			}
-			return "", corrupt
+			return "", &failureDetail{cause: corrupt, Site: "extract.rar5_mixed", Volume: i + 1}
 		}
 		if index >= count || paths[index] != "" {
-			return "", corrupt
+			return "", &failureDetail{cause: corrupt, Site: "extract.rar5_number", Volume: i + 1}
 		}
 		paths[index] = path
 		changed = changed || index != i

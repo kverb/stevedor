@@ -153,18 +153,18 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	input := append([]string{"-protocol_whitelist", protocol}, demuxer...)
 	raw, e := probeJSON(ctx, append(input, src)...)
 	if e != nil {
-		return e
+		return processingAt("package.source_probe")
 	}
 	var probe struct {
 		Streams []sourceStream
 		Format  struct{ Duration string }
 	}
 	if json.Unmarshal(raw, &probe) != nil {
-		return processing
+		return processingAt("package.source_json")
 	}
 	duration, e := strconv.ParseFloat(probe.Format.Duration, 64)
 	if e != nil || !(duration > 0 && duration <= 86400) {
-		return processing
+		return processingAt("package.source_duration")
 	}
 	plan, e := selectForLanguage(probe.Streams, j.originalLanguage)
 	if e != nil {
@@ -209,7 +209,11 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	var diagnostic muxDiagnostic
 	cmd.Stderr = &diagnostic
 	if cmd.Run() != nil {
-		return diagnostic.failure(plan)
+		err := diagnostic.failure(plan)
+		if err == processing {
+			return processingAt(diagnostic.site())
+		}
+		return err
 	}
 	if _, e = files(out, duration); e != nil {
 		return e
@@ -222,11 +226,11 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	// Keep ffprobe's streams array intact for existing readers.
 	var metadata map[string]json.RawMessage
 	if json.Unmarshal(raw, &metadata) != nil {
-		return processing
+		return processingAt("package.metadata_json")
 	}
 	var format map[string]json.RawMessage
 	if json.Unmarshal(metadata["format"], &format) != nil {
-		return processing
+		return processingAt("package.format_json")
 	}
 	format["filename"], _ = json.Marshal(filename)
 	metadata["format"], _ = json.Marshal(format)
@@ -234,11 +238,11 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	metadata["stream_selection"], _ = json.Marshal(plan)
 	metadata["probe"], e = json.Marshal(packaged)
 	if e != nil {
-		return processing
+		return processingAt("package.probe_encode")
 	}
 	raw, e = json.Marshal(metadata)
 	if e != nil {
-		return processing
+		return processingAt("package.metadata_encode")
 	}
 	if e = os.WriteFile(out+"/package.json", raw, 0600); e != nil {
 		return e
@@ -256,21 +260,24 @@ func files(dir string, duration float64) ([]string, error) {
 	for _, line := range strings.Split(string(b), "\n") {
 		if strings.HasPrefix(line, "#EXTINF:") {
 			d, e := strconv.ParseFloat(strings.TrimSuffix(line[8:], ","), 64)
-			if e != nil || !(d > 0) {
-				return nil, processing
+			if e != nil || !(d > 0 && d <= 86400) {
+				return nil, processingAt("playlist.segment_duration")
 			}
 			total += d
 			count++
 		}
 		if line != "" && line[0] != '#' {
 			if line != fmt.Sprintf("seg%05d.m4s", len(names)-1) {
-				return nil, processing
+				return nil, processingAt("playlist.segment_name")
 			}
 			names = append(names, line)
 		}
 	}
-	if !strings.Contains(string(b), "#EXT-X-MAP:URI=\"init.mp4\"") || !strings.HasSuffix(strings.TrimSpace(string(b)), "#EXT-X-ENDLIST") || count == 0 || count != len(names)-1 || math.Abs(total-duration) > 1 {
-		return nil, processing
+	if !strings.Contains(string(b), "#EXT-X-MAP:URI=\"init.mp4\"") || !strings.HasSuffix(strings.TrimSpace(string(b)), "#EXT-X-ENDLIST") || count == 0 || count != len(names)-1 {
+		return nil, processingAt("playlist.structure")
+	}
+	if math.Abs(total-duration) > 1 {
+		return nil, &failureDetail{cause: processing, Site: "playlist.duration", ExpectedSeconds: duration, PlaylistSeconds: total, Segments: count}
 	}
 	return append(names, "playlist.m3u8", "package.json"), nil
 }
@@ -318,7 +325,7 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		return "", e
 	}
 	if !ok {
-		return "", processing
+		return "", processingAt("package.cache_validation")
 	}
 	b, e := json.Marshal(m)
 	if e != nil {

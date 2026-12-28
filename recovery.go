@@ -238,7 +238,11 @@ func extractMember(src, dst string, expected int, name string) (string, string, 
 			}
 		}
 		if err != nil || n != h.UnPackedSize {
-			return "", "", corrupt
+			site := "extract.member_length"
+			if err != nil {
+				site = "extract.member_read"
+			}
+			return "", "", &failureDetail{cause: corrupt, Site: site, ExpectedBytes: h.UnPackedSize, Size: n, Volume: len(r.Volumes())}
 		}
 	}
 	if len(r.Volumes()) != expected {

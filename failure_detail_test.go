@@ -199,3 +199,42 @@ func TestLocalParseFailureIdempotentOnReplay(t *testing.T) {
 		t.Fatalf("expected 1 jobless failure_detail row on replay, got %d", count)
 	}
 }
+
+func TestDurationDetail(t *testing.T) {
+	fixture(t)
+	accept(t, assign())
+	b := []byte("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:10.5,\nseg00000.m4s\n#EXT-X-ENDLIST\n")
+	mustRemote(t, os.WriteFile("playlist.m3u8", b, 0600))
+	_, err := files(".", 20)
+	if !errors.Is(err, processing) {
+		t.Fatal(err)
+	}
+	mustRemote(t, (job{id: 1}).fail("failed", err))
+	d := recordedFailure(t, "media_processing")
+	if d.Site != "playlist.duration" || d.PlaylistSeconds != 10.5 || d.ExpectedSeconds != 20 || d.Segments != 1 {
+		t.Fatal(d)
+	}
+}
+func TestMuxDetailRedaction(t *testing.T) {
+	msg := muxDiagnostic("http://127.0.0.1/private/secret: Invalid data found when processing input")
+	detail := processingAt(msg.site())
+	if detail.Site != "mux.invalid_input" || strings.Contains(detail.json(), "secret") {
+		t.Fatal(detail)
+	}
+}
+func TestRARReadDetail(t *testing.T) {
+	fixture(t)
+	accept(t, assign())
+	b := archive("film.mkv", []byte("example"), 0)
+	b[len(b)-8] ^= 1
+	mustRemote(t, os.WriteFile("test.rar", b, 0600))
+	_, err := extract("test.rar", "out", 1)
+	if !errors.Is(err, corrupt) {
+		t.Fatal(err)
+	}
+	mustRemote(t, (job{id: 1}).fail("failed", err))
+	d := recordedFailure(t, "integrity_failure")
+	if d.Site != "extract.member_read" || d.ExpectedBytes != 7 || d.Volume != 1 {
+		t.Fatal(d)
+	}
+}

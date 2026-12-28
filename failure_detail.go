@@ -19,22 +19,27 @@ type candidateFile struct {
 
 // Only the original reason crosses the reporting boundary.
 type failureDetail struct {
-	cause      error
-	Reason     string          `json:"reason"`
-	Site       string          `json:"site"`
-	Attempt    string          `json:"attempt,omitempty"`
-	Generation int             `json:"generation,omitempty"`
-	RemoteID   int64           `json:"rutter_attempt_id,omitempty"`
-	Candidates []candidateFile `json:"candidates,omitempty"`
-	Total      int             `json:"total,omitempty"`
-	Name       string          `json:"name,omitempty"`
-	Extension  string          `json:"extension"`
-	Key        string          `json:"key,omitempty"`
-	Size       int64           `json:"size,omitempty"`
-	Attempts   int             `json:"attempts,omitempty"`
-	FirstBytes string          `json:"first_bytes_hex,omitempty"`
-	Message    string          `json:"error,omitempty"`
-	Truncated  bool            `json:"truncated,omitempty"`
+	cause           error
+	Reason          string          `json:"reason"`
+	Site            string          `json:"site"`
+	Attempt         string          `json:"attempt,omitempty"`
+	Generation      int             `json:"generation,omitempty"`
+	RemoteID        int64           `json:"rutter_attempt_id,omitempty"`
+	Candidates      []candidateFile `json:"candidates,omitempty"`
+	Total           int             `json:"total,omitempty"`
+	Name            string          `json:"name,omitempty"`
+	Extension       string          `json:"extension"`
+	Key             string          `json:"key,omitempty"`
+	Size            int64           `json:"size,omitempty"`
+	Attempts        int             `json:"attempts,omitempty"`
+	FirstBytes      string          `json:"first_bytes_hex,omitempty"`
+	Message         string          `json:"error,omitempty"`
+	ExpectedSeconds float64         `json:"expected_seconds,omitempty"`
+	PlaylistSeconds float64         `json:"playlist_seconds,omitempty"`
+	Segments        int             `json:"segments,omitempty"`
+	ExpectedBytes   int64           `json:"expected_bytes,omitempty"`
+	Volume          int             `json:"volume,omitempty"`
+	Truncated       bool            `json:"truncated,omitempty"`
 }
 
 func (d *failureDetail) Error() string { return d.cause.Error() }
@@ -106,4 +111,10 @@ func (d failureDetail) json() string {
 func (d *failureDetail) record(tx *sql.Tx, jobID any) error {
 	_, err := tx.Exec("INSERT INTO events(job,kind,reason) VALUES(?,'failure_detail',?)", jobID, d.json())
 	return err
+}
+
+// Sites are constants. Keep tool stderr, private input URLs and paths
+// out of the queue database and the remote failure report.
+func processingAt(site string) *failureDetail {
+	return &failureDetail{cause: processing, Site: site}
 }

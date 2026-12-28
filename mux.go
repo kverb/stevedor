@@ -32,7 +32,7 @@ func probePackage(ctx context.Context, out string, plan *streamPlan) (rec, error
 	}
 	var root rec
 	if json.Unmarshal(raw, &root) != nil {
-		return nil, processing
+		return nil, processingAt("package.playlist_probe_json")
 	}
 	streams := asArr(root["streams"])
 	if len(streams) != 2 {
@@ -71,4 +71,22 @@ func (d muxDiagnostic) failure(plan streamPlan) error {
 		return errors.New("unsupported_fmp4_codec")
 	}
 	return processing
+}
+
+func (d muxDiagnostic) site() string {
+	msg := strings.ToLower(string(d))
+	switch {
+	case strings.Contains(msg, "no space left on device"):
+		return "mux.disk_full"
+	case strings.Contains(msg, "non-monoton") || strings.Contains(msg, "invalid dts"):
+		return "mux.timestamps"
+	case strings.Contains(msg, "invalid data found") || strings.Contains(msg, "corrupt input packet"):
+		return "mux.invalid_input"
+	case strings.Contains(msg, "subtitle"):
+		return "mux.subtitles"
+	case strings.Contains(msg, "error writing"):
+		return "mux.write"
+	default:
+		return "mux.ffmpeg"
+	}
 }

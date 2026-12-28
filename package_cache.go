@@ -27,7 +27,7 @@ type output struct {
 func (j job) seal(dir string) error {
 	raw, e := os.ReadFile(dir + "/package.json")
 	if e != nil {
-		return processing
+		return processingAt("seal.read_metadata")
 	}
 	var p struct {
 		Format        struct{ Duration string }
@@ -36,11 +36,11 @@ func (j job) seal(dir string) error {
 		Selection     streamPlan      `json:"stream_selection"`
 	}
 	if json.Unmarshal(raw, &p) != nil {
-		return processing
+		return processingAt("seal.metadata_json")
 	}
 	duration, e := strconv.ParseFloat(p.Format.Duration, 64)
 	if e != nil || !(duration > 0 && duration <= 86400) {
-		return processing
+		return processingAt("seal.duration")
 	}
 	if p.VideoDuration > 0 && p.VideoDuration < duration {
 		duration = p.VideoDuration
@@ -50,12 +50,12 @@ func (j job) seal(dir string) error {
 		return e
 	}
 	if len(p.Selection.Kept) != 2 {
-		return processing
+		return processingAt("seal.stream_count")
 	}
 	var sidecars []string
 	for _, sub := range p.Selection.Sidecars {
 		if sub.Name != sidecarName(sub.Language, sub.Index) {
-			return processing
+			return processingAt("seal.sidecar_name")
 		}
 		sidecars = append(sidecars, sub.Name)
 	}
@@ -70,7 +70,7 @@ func (j job) seal(dir string) error {
 	for _, name := range names {
 		hash, n, e := fileSHA256(dir + "/" + name)
 		if e != nil || n <= 0 {
-			return processing
+			return processingAt("seal.empty_or_missing_file")
 		}
 		m.Files = append(m.Files, object{name, hash, n})
 	}
@@ -92,7 +92,7 @@ func (j job) cached() (output, bool, error) {
 		return m, false, e
 	}
 	if json.Unmarshal([]byte(raw), &m) != nil || len(m.Files) == 0 || m.Prefix != j.prefix {
-		return m, false, processing
+		return m, false, processingAt("cache.manifest")
 	}
 	for _, o := range m.Files {
 		if e = j.active(); e != nil {
