@@ -141,46 +141,92 @@ func extractMember(src, dst string, expected int, name string) (string, string, 
 		return "", "", refused("extract.open", name, nil)
 	}
 	defer r.Close()
-	h, e := r.Next()
-	if errors.Is(e, rar.ErrArchiveEncrypted) {
-		return "", "", password
+	// Keep single-file archives seekable. Multiple entries take the
+	// materialized path, where we verify every member before publishing.
+	if dst != "" {
+		defer os.Remove(dst + ".tmp")
 	}
-	if e != nil {
-		return "", "", refused("extract.header", name, nil)
-	}
-	if h.Encrypted || h.HeaderEncrypted {
-		return "", "", password
-	}
-	if !h.Mode().IsRegular() || h.LinkType != 0 || h.IsDir || strings.ContainsAny(h.Name, "/\\:") || h.Name == ".." || h.UnKnownSize || h.UnPackedSize <= 0 || h.UnPackedSize > 128<<30 {
-		return "", "", refused("extract.entry", h.Name, nil)
-	}
-	if dst == "" {
-		if h.Solid || (expected == 1 && h.PackedSize != h.UnPackedSize) {
+	var feature string
+	var firstSample bool
+	var size, metadata, samples int64
+	for entries := 0; ; entries++ {
+		h, err := r.Next()
+		if err == io.EOF {
+			break
+		}
+		if errors.Is(err, rar.ErrArchiveEncrypted) {
+			return "", "", password
+		}
+		if err != nil {
+			return "", "", refused("extract.header", name, nil)
+		}
+		if h.Encrypted || h.HeaderEncrypted {
+			return "", "", password
+		}
+		if entries >= 128 || !h.Mode().IsRegular() || h.LinkType != 0 || h.IsDir || strings.ContainsAny(h.Name, "/\\:\x00") || h.Name == ".." || h.Name == "" || h.UnKnownSize || h.UnPackedSize < 0 || h.UnPackedSize > 128<<30 {
+			return "", "", refused("extract.entry", h.Name, nil)
+		}
+		if dst == "" && (entries > 0 || h.Solid || (expected == 1 && h.PackedSize != h.UnPackedSize)) {
 			return "", "", refused("extract.virtual_storage", h.Name, nil)
 		}
-		n, e := io.Copy(io.Discard, io.LimitReader(r, h.UnPackedSize+1))
-		if e != nil || n != h.UnPackedSize {
+		// An archive with a single member may legitimately be named
+		// sample.mkv. Reclassify it only once another member appears.
+		if entries == 1 && firstSample {
+			samples = size
+			if samples > 512<<20 {
+				return "", "", refused("extract.samples", feature, nil)
+			}
+			feature, size = "", 0
+		}
+		sample := subordinate.MatchString(h.Name) && sampleVideo.MatchString(h.Name)
+		var out io.Writer = io.Discard
+		var file *os.File
+		switch {
+		case metadataFile(h.Name):
+			metadata += h.UnPackedSize
+			if metadata > 64<<20 {
+				return "", "", refused("extract.metadata", h.Name, nil)
+			}
+		case entries > 0 && sample:
+			samples += h.UnPackedSize
+			if samples > 512<<20 {
+				return "", "", refused("extract.samples", h.Name, nil)
+			}
+		default:
+			if feature != "" || h.UnPackedSize == 0 {
+				return "", "", refused("extract.multiple_features", h.Name, nil)
+			}
+			feature, size = h.Name, h.UnPackedSize
+			firstSample = entries == 0 && sample
+			if dst != "" {
+				if e = disk(size * 2); e != nil {
+					return "", "", e
+				}
+				file, e = os.Create(dst + ".tmp")
+				if e != nil {
+					return "", "", e
+				}
+				out = file
+			}
+		}
+		n, err := io.Copy(out, io.LimitReader(r, h.UnPackedSize+1))
+		if file != nil {
+			if ce := file.Close(); ce != nil {
+				return "", "", ce
+			}
+		}
+		if err != nil || n != h.UnPackedSize {
 			return "", "", corrupt
 		}
-		if _, e = r.Next(); e != io.EOF || len(r.Volumes()) != expected {
-			return "", "", refused("extract.virtual_volumes", h.Name, nil)
-		}
-		return src, h.Name, nil
 	}
-	if e = disk(h.UnPackedSize * 2); e != nil {
-		return "", "", e
+	if len(r.Volumes()) != expected {
+		return "", "", refused("extract.volumes", name, nil)
 	}
-	f, e := os.Create(dst + ".tmp")
-	if e != nil {
-		return "", "", e
+	if feature == "" || samples*10 >= size {
+		return "", "", refused("extract.feature", name, nil)
 	}
-	n, e := io.Copy(f, io.LimitReader(r, h.UnPackedSize+1))
-	ce := f.Close()
-	if e != nil || ce != nil || n != h.UnPackedSize {
-		return "", "", corrupt
+	if dst == "" {
+		return src, feature, nil
 	}
-	if _, e = r.Next(); e != io.EOF || len(r.Volumes()) != expected {
-		return "", "", refused("extract.volumes", h.Name, nil)
-	}
-	return dst, h.Name, os.Rename(dst+".tmp", dst)
+	return dst, feature, os.Rename(dst+".tmp", dst)
 }

@@ -153,3 +153,49 @@ func TestVirtual(t *testing.T) {
 		}
 	}
 }
+
+func TestRARExtras(t *testing.T) {
+	fixture(t)
+	feature := bytes.Repeat([]byte("feature"), 100)
+	// Each fixture has a seven-byte signature, thirteen-byte main header
+	// and seven-byte end marker. Concatenate only the file records.
+	build := func(entries ...[]byte) []byte {
+		b := append([]byte{}, entries[0][:20]...)
+		for _, entry := range entries {
+			b = append(b, entry[20:len(entry)-7]...)
+		}
+		return append(b, entries[0][len(entries[0])-7:]...)
+	}
+	video := archive("film.mkv", feature, 0)
+	nfo := archive("film.nfo", []byte("info"), 0)
+	sample := archive("film-sample.mkv", []byte("preview"), 0)
+	for _, tc := range []struct {
+		ok   bool
+		data []byte
+	}{
+		{true, build(video, nfo, sample)}, {true, build(nfo, sample, video)}, {true, build(sample, nfo, video)},
+		{false, build(video, video)}, {false, build(video, archive("../bad.nfo", []byte("bad"), 0))},
+		{false, build(sample, nfo)}, {false, build(video, archive("film-sample.mkv", feature, 0))},
+		{false, build(video, archive("extra.exe", []byte("x"), 0))},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(dir+"/f.rar", tc.data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := extract(dir+"/f.rar", "", 1); !errors.Is(err, unsupported) {
+			t.Fatalf("unexpected virtual result %v", err)
+		}
+		path, name, err := extractMember(dir+"/f.rar", dir+"/out", 1, "film.rar")
+		if tc.ok {
+			data, readErr := os.ReadFile(path)
+			if err != nil || readErr != nil || name != "film.mkv" || !bytes.Equal(data, feature) {
+				t.Fatalf("%s %v %v", name, err, readErr)
+			}
+		} else if _, stat := os.Stat(dir + "/out"); err == nil || !os.IsNotExist(stat) {
+			t.Fatal("unsafe archive", err)
+		}
+		if _, stat := os.Stat(dir + "/out.tmp"); !os.IsNotExist(stat) {
+			t.Fatal("left partial output")
+		}
+	}
+}
