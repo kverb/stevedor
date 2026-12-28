@@ -30,9 +30,10 @@ func (j job) seal(dir string) error {
 		return processing
 	}
 	var p struct {
-		Format    struct{ Duration string }
-		Probe     json.RawMessage `json:"probe"`
-		Selection streamPlan      `json:"stream_selection"`
+		Format        struct{ Duration string }
+		Probe         json.RawMessage `json:"probe"`
+		VideoDuration float64         `json:"video_duration"`
+		Selection     streamPlan      `json:"stream_selection"`
 	}
 	if json.Unmarshal(raw, &p) != nil {
 		return processing
@@ -40,6 +41,9 @@ func (j job) seal(dir string) error {
 	duration, e := strconv.ParseFloat(p.Format.Duration, 64)
 	if e != nil || !(duration > 0 && duration <= 86400) {
 		return processing
+	}
+	if p.VideoDuration > 0 && p.VideoDuration < duration {
+		duration = p.VideoDuration
 	}
 	names, e := files(dir, duration)
 	if e != nil {

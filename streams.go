@@ -15,7 +15,8 @@ type sourceStream struct {
 		Default  int `json:"default"`
 		Attached int `json:"attached_pic"`
 	}
-	Tags struct{ Language string }
+	Duration string `json:"duration"`
+	Tags     struct{ Language, Duration string }
 }
 
 var videoTags = map[string]string{"h264": "avc1", "hevc": "hvc1", "av1": "av01"}

@@ -174,6 +174,8 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 		return e
 	}
 	video, audio := plan.Kept[0], plan.Kept[1]
+	containerDuration := duration
+	duration = videoDuration(ctx, input, src, probe.Streams, video.Index, duration)
 	args := []string{"-nostdin", "-v", "error", "-xerror"}
 	args = append(args, input...)
 	args = append(args, "-i", src,
@@ -189,6 +191,9 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	if audio.Codec == "truehd" {
 		// FFmpeg 7 marks the MP4 TrueHD sample entry experimental.
 		args = append(args, "-strict", "-2")
+	}
+	if duration < containerDuration {
+		args = append(args, "-t", strconv.FormatFloat(duration, 'f', 6, 64))
 	}
 	args = append(args, "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
 		"-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out+"/seg%05d.m4s", "-y", out+"/playlist.m3u8")
@@ -225,6 +230,7 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	}
 	format["filename"], _ = json.Marshal(filename)
 	metadata["format"], _ = json.Marshal(format)
+	metadata["video_duration"], _ = json.Marshal(duration)
 	metadata["stream_selection"], _ = json.Marshal(plan)
 	metadata["probe"], e = json.Marshal(packaged)
 	if e != nil {
