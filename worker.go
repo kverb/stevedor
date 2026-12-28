@@ -109,6 +109,9 @@ func (j job) run() error {
 	if !cached {
 		j.volumes = len(m.volumes)
 		var member string
+		if j.volumes > 1 {
+			defer os.RemoveAll(j.dir + "/source.ordered")
+		}
 		source, member, e = j.acquireMember(m)
 		if e != nil {
 			return e

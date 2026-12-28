@@ -76,6 +76,12 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 			return "", "", e
 		}
 		expected := max(1, len(m.volumes))
+		if expected > 1 {
+			src, e = orderedRAR(j.dir+"/source", expected, m.legacyStem != "")
+			if e != nil {
+				return "", "", e
+			}
+		}
 		if path, member, e := extractMember(src, "", expected, m.sourceName); e == nil {
 			j.progress.update(verifying, 1, 1)
 			return path, member, nil
