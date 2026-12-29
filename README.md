@@ -1,10 +1,6 @@
 # Stevedor
 
-Built as Rutter’s download agent, Stevedor is a self-contained NZB download client that fetches over NNTP/TLS, verifies and repairs with PAR2, and seals releases as HLS packages in object storage.
-
-## Why Stevedor?
-
-One client takes a release from the first article to the final playlist. SQLite checkpoints let it reuse verified downloads and sealed packages after a restart. When a job stops, you can tell a missing article from a corrupt one, a repair limit from an unsupported codec.
+Built as Rutter’s download agent, Stevedor is a self-contained NZB download client that fetches over NNTP/TLS, verifies and repairs with PAR2, and re-packages releases as HLS playlist and segments in object storage. I have no need for a general-purpose or NZB-oriented usenet article reader / downloader. I wanted a software that is purpose-built for my VOD stack, that I can customize to fit my needs, without resorting to kludgy post-processing scripts.
 
 ## From NZB to HLS
 
