@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const archiveRecipe = "svt-sdr-10-crf22-p5-v1"
+const archiveRecipe = "svt-hdr-10-crf22-p5-v2"
 
 func archiveWorker() bool { return os.Getenv("ARCHIVE_WORKER_ID") != "" }
 
@@ -29,13 +29,15 @@ func archiveHeaders(req *http.Request) error {
 
 func packageTimeout() time.Duration {
 	if archiveWorker() {
-		return 72 * time.Hour
+		// Safety ceiling only; Rutter's 2-hour no-progress lease reaper handles real stalls.
+		return 14 * 24 * time.Hour
 	}
 	return 4 * time.Hour
 }
 
 func archiveVideo(streams []sourceStream, plan *streamPlan) ([]string, error) {
 	v := &plan.Kept[0]
+	var colorArgs []string
 	for _, s := range streams {
 		if s.Index == plan.Kept[1].Index && s.alternateAudio() {
 			return nil, errors.New("archive_alternate_audio")
@@ -43,18 +45,32 @@ func archiveVideo(streams []sourceStream, plan *streamPlan) ([]string, error) {
 		if s.Index != v.Index {
 			continue
 		}
-		// Fail closed on untagged high bit depth and HDR. No tone mapping in v1.
-		if s.Transfer != "bt709" && s.Transfer != "smpte170m" && !(s.Transfer == "" && s.Pixel == "yuv420p") || s.Primaries == "bt2020" || s.Interlaced != "progressive" && s.Interlaced != "" {
+		if s.Interlaced != "progressive" && s.Interlaced != "" {
 			return nil, errors.New("archive_unsupported_video")
 		}
 		for _, d := range s.SideData {
-			if d.Type == "DOVI configuration record" || d.Type == "Mastering display metadata" {
-				return nil, errors.New("archive_hdr")
+			if d.Type == "DOVI configuration record" {
+				return nil, errors.New("archive_dolby_vision")
 			}
+		}
+		switch s.Transfer {
+		case "smpte2084":
+			colorArgs = []string{"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"}
+		case "arib-std-b67":
+			colorArgs = []string{"-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc"}
+		case "bt709", "smpte170m":
+			// SDR: keep existing behavior.
+		case "":
+			if s.Pixel != "yuv420p" && s.Primaries == "bt2020" {
+				return nil, errors.New("archive_unsupported_video")
+			}
+		default:
+			return nil, errors.New("archive_unsupported_video")
 		}
 	}
 	v.SourceCodec, v.Codec = v.Codec, "av1"
-	return []string{"-c:v", "libsvtav1", "-preset", "5", "-crf", "22", "-pix_fmt", "yuv420p10le", "-g", "144", "-svtav1-params", fmt.Sprintf("lp=%d", min(runtime.NumCPU(), 8))}, nil
+	args := []string{"-c:v", "libsvtav1", "-preset", "5", "-crf", "22", "-pix_fmt", "yuv420p10le", "-g", "144", "-svtav1-params", fmt.Sprintf("lp=%d", min(runtime.NumCPU(), 8))}
+	return append(args, colorArgs...), nil
 }
 
 func verifyArchive(ctx context.Context, out string) error {

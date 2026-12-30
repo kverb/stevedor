@@ -102,7 +102,7 @@ func (j job) fail(state string, cause error) error {
  WHERE d.acquisition=j.acquisition AND d.rejection='' AND NOT EXISTS(SELECT 1 FROM jobs WHERE attempt=d.attempt)
  AND (SELECT count(*) FROM jobs WHERE acquisition=j.acquisition)<3
  AND (SELECT min(created) FROM jobs WHERE acquisition=j.acquisition)>unixepoch()-14400
- AND (SELECT coalesce(sum(wire),0) FROM counters JOIN jobs ON id=job WHERE acquisition=j.acquisition)<137438953472
+ AND (SELECT coalesce(sum(wire),0) FROM counters JOIN jobs ON id=job WHERE acquisition=j.acquisition)<274877906944
  ORDER BY rank LIMIT 1`, j.id)
 		if e != nil {
 			return e
