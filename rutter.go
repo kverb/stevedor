@@ -30,6 +30,7 @@ type assignment struct {
 }
 type agentReport struct {
 	attemptKey
+	Segments int64        `json:"segments,omitempty"`
 	Progress *int         `json:"progress,omitempty"`
 	State    string       `json:"state,omitempty"`
 	Reason   string       `json:"reason,omitempty"`
@@ -100,9 +101,18 @@ func (r *rutterClient) call(route string, body any, decode func(*json.Decoder) e
 		reader = bytes.NewReader(data)
 		method = http.MethodPost
 	}
-	req, e := http.NewRequest(method, r.origin+"/api/agent/"+route, reader)
+	base := "/api/agent/"
+	if archiveWorker() {
+		base = "/api/archive/"
+	}
+	req, e := http.NewRequest(method, r.origin+base+route, reader)
 	if e != nil {
 		return e
+	}
+	if archiveWorker() {
+		if err := archiveHeaders(req); err != nil {
+			return err
+		}
 	}
 	req.Header.Set(agentHeader, r.token)
 	if body != nil {
@@ -267,12 +277,18 @@ func (r *rutterClient) advance(id int64) error {
 		if p == nil || time.Now().Before(p.next) {
 			return nil
 		}
-		p.next = time.Now().Add(10 * time.Second)
+		if !archiveWorker() {
+			p.next = time.Now().Add(10 * time.Second)
+		}
 		report.Progress = p.sample(stage, jobID)
-		if report.Progress == nil || *report.Progress+1 <= p.acknowledged[stage] {
+		if !archiveWorker() && (report.Progress == nil || *report.Progress+1 <= p.acknowledged[stage]) {
 			return nil
 		}
 		report.State = agentStages[stage]
+	}
+	if archiveWorker() && p != nil {
+		report.Segments = p.written.Load()
+		p.next = time.Now().Add(45 * time.Second)
 	}
 	e = r.call(route, report, func(d *json.Decoder) error {
 		var ack struct {
@@ -312,7 +328,9 @@ func (r *rutterClient) advance(id int64) error {
 	default:
 		if report.Progress != nil {
 			p.acknowledged[stage] = *report.Progress + 1
-			p.next = time.Now().Add(10 * time.Second)
+			if !archiveWorker() {
+				p.next = time.Now().Add(10 * time.Second)
+			}
 		}
 		_, e = db.Exec("UPDATE rutter_attempts SET sent=?,retries=0,due=0 WHERE id=?", stage, id)
 	}

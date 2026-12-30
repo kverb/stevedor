@@ -122,7 +122,7 @@ func (j job) run() error {
 	}
 	packaging.Lock()
 	defer packaging.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), packageTimeout())
 	defer cancel()
 	go func() {
 		tick := time.NewTicker(time.Second)

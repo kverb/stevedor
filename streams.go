@@ -10,6 +10,13 @@ import (
 )
 
 type sourceStream struct {
+	Transfer   string `json:"color_transfer"`
+	Primaries  string `json:"color_primaries"`
+	Pixel      string `json:"pix_fmt"`
+	Interlaced string `json:"field_order"`
+	SideData   []struct {
+		Type string `json:"side_data_type"`
+	} `json:"side_data_list"`
 	Index       int    `json:"index"`
 	Type        string `json:"codec_type"`
 	Codec       string `json:"codec_name"`

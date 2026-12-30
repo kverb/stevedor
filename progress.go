@@ -24,6 +24,7 @@ const (
 type attemptProgress struct {
 	// Store percent + 1 so zero means unknown.
 	values       [len(agentStages)]atomic.Int32
+	written      atomic.Int64
 	segments     atomic.Int64
 	next         time.Time
 	acknowledged [len(agentStages)]int
@@ -64,6 +65,7 @@ func (p *attemptProgress) sample(stage, jobID int) *int {
 					written++
 				}
 			}
+			p.written.Store(written)
 			p.update(stage, written, expected)
 		}
 	}

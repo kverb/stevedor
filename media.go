@@ -179,13 +179,22 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	args := []string{"-nostdin", "-v", "error", "-xerror"}
 	args = append(args, input...)
 	args = append(args, "-i", src,
-		"-map", video.mapping(), "-map", audio.mapping(), "-c:v", "copy")
+		"-map", video.mapping(), "-map", audio.mapping())
+	if archiveWorker() {
+		enc, err := archiveVideo(probe.Streams, &plan)
+		if err != nil {
+			return err
+		}
+		args = append(args, enc...)
+	} else {
+		args = append(args, "-c:v", "copy")
+	}
 	if audio.SourceCodec == "flac" {
 		args = append(args, "-c:a", "aac", "-b:a", "256k")
 	} else {
 		args = append(args, "-c:a", "copy")
 	}
-	if video.Codec == "hevc" {
+	if plan.Kept[0].Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
 	}
 	if audio.Codec == "truehd" {
@@ -231,6 +240,12 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	var format map[string]json.RawMessage
 	if json.Unmarshal(metadata["format"], &format) != nil {
 		return processingAt("package.format_json")
+	}
+	if archiveWorker() {
+		if e = verifyArchive(ctx, out); e != nil {
+			return e
+		}
+		metadata["archive_recipe"], _ = json.Marshal(archiveRecipe)
 	}
 	format["filename"], _ = json.Marshal(filename)
 	metadata["format"], _ = json.Marshal(format)

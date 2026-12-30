@@ -125,7 +125,7 @@ func (m *manifest) selectFeature(files []mediaFile) error {
 }
 
 func parse(s string) (m manifest, e error) {
-	if len(s) > 8<<20 {
+	if len(s) > 24<<20 || (!archiveWorker() && len(s) > 8<<20) {
 		return m, invalid
 	}
 	var doc struct {

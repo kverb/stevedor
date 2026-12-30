@@ -1,0 +1,31 @@
+[Unit]
+Description=Stevedor archive worker
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/media/transcode/stevedor-archive
+
+[Service]
+Type=simple
+User=stevedor-archive
+Group=stevedor-archive
+WorkingDirectory=/media/transcode/stevedor-archive
+EnvironmentFile=/etc/stevedor-archive/agent.env
+Environment=PATH=/usr/bin:/usr/sbin:/bin
+ExecStart=/usr/local/bin/stevedor-archive daemon
+Restart=on-failure
+RestartSec=15
+Nice=15
+CPUQuota=600%
+MemoryMax=7G
+TasksMax=512
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/media/transcode/stevedor-archive
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
