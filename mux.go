@@ -10,7 +10,7 @@ import (
 )
 
 func probeJSON(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := tool(ctx, "ffprobe", append([]string{"-v", "error", "-show_streams", "-show_format", "-of", "json"}, args...)...)
+	cmd := tool(ctx, "ffprobe", append([]string{"-v", "error", "-show_streams", "-show_format", "-show_chapters", "-of", "json"}, args...)...)
 	pipe, e := cmd.StdoutPipe()
 	if e != nil || cmd.Start() != nil {
 		return nil, processing

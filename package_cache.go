@@ -14,6 +14,7 @@ type object struct {
 }
 type output struct {
 	Probe       json.RawMessage `json:"probe,omitempty"`
+	Chapters    json.RawMessage `json:"chapters,omitempty"`
 	Streams     streamPlan      `json:"streams"`
 	Agent       string          `json:"agent_id"`
 	Attempt     string          `json:"attempt_id"`
@@ -32,6 +33,7 @@ func (j job) seal(dir string) error {
 	var p struct {
 		Format        struct{ Duration string }
 		Probe         json.RawMessage `json:"probe"`
+		Chapters      json.RawMessage `json:"chapters"`
 		VideoDuration float64         `json:"video_duration"`
 		Selection     streamPlan      `json:"stream_selection"`
 	}
@@ -60,7 +62,7 @@ func (j job) seal(dir string) error {
 		sidecars = append(sidecars, sub.Name)
 	}
 	names = append(sidecars, names...)
-	m := output{Probe: p.Probe, Streams: p.Selection, Agent: os.Getenv("AGENT_ID"), Attempt: j.attempt, Acquisition: j.acq, Generation: j.gen, Prefix: j.prefix}
+	m := output{Probe: p.Probe, Chapters: p.Chapters, Streams: p.Selection, Agent: os.Getenv("AGENT_ID"), Attempt: j.attempt, Acquisition: j.acq, Generation: j.gen, Prefix: j.prefix}
 	if m.Agent == "" {
 		m.Agent = "local"
 	}

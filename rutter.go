@@ -42,6 +42,7 @@ type agentCommit struct {
 type agentManifest struct {
 	Files    []agentFile     `json:"files"`
 	Probe    json.RawMessage `json:"probe"`
+	Chapters json.RawMessage `json:"chapters,omitempty"`
 	Sidecars []agentFile     `json:"sidecars"`
 	Format   string          `json:"format"`
 	Size     int64           `json:"size_bytes"`
@@ -352,7 +353,7 @@ func sealedCommit(jobID int) (*agentCommit, error) {
 	if e := json.Unmarshal([]byte(raw), &out); e != nil {
 		return nil, e
 	}
-	m := agentManifest{Probe: out.Probe, Format: "cmaf", Sidecars: []agentFile{}}
+	m := agentManifest{Probe: out.Probe, Chapters: out.Chapters, Format: "cmaf", Sidecars: []agentFile{}}
 	for _, f := range out.Files {
 		file := agentFile{Path: f.Name, Size: f.Bytes, Digest: f.SHA256}
 		m.Files = append(m.Files, file)
