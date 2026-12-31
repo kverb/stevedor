@@ -125,7 +125,7 @@ func (m *manifest) selectFeature(files []mediaFile) error {
 }
 
 func parse(s string) (m manifest, e error) {
-	if len(s) > 24<<20 || (!archiveWorker() && len(s) > 8<<20) {
+	if len(s) > 32<<20 || (!archiveWorker() && len(s) > 8<<20) {
 		return m, invalid
 	}
 	var doc struct {
@@ -181,7 +181,11 @@ func parse(s string) (m manifest, e error) {
 		} else if match := volumePattern.FindStringSubmatch(file.Subject); match != nil {
 			m.contentBytes += size
 			n := int(number(match[1]))
-			if n < 1 || n > 1000 || vols[n] != nil {
+			maxVols := 1000
+			if archiveWorker() {
+				maxVols = 4000
+			}
+			if n < 1 || n > maxVols || vols[n] != nil {
 				return m, invalid
 			}
 			if n == 1 {
@@ -200,7 +204,11 @@ func parse(s string) (m manifest, e error) {
 			files = append(files, mediaFile{name, size, file.Parts})
 		}
 	}
-	if len(payload) == 0 || len(payload) > 100000 {
+	maxPayload := 100000
+	if archiveWorker() {
+		maxPayload = 350000
+	}
+	if len(payload) == 0 || len(payload) > maxPayload {
 		return m, invalid
 	}
 	m.digest = fingerprint(payload)
