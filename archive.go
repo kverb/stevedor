@@ -24,6 +24,22 @@ func archiveHeaders(req *http.Request) error {
 	req.Header.Set("X-Archive-Recipe", archiveRecipe)
 	req.Header.Set("X-Archive-Free", fmt.Sprint(fs.Bavail*uint64(fs.Bsize)))
 	req.Header.Set("X-Archive-CPUs", fmt.Sprint(runtime.NumCPU()))
+	t := collectHostTelemetry()
+	if t.MemBytes > 0 {
+		req.Header.Set("X-Archive-Mem-Bytes", fmt.Sprint(t.MemBytes))
+	}
+	if t.MemLimitBytes > 0 {
+		req.Header.Set("X-Archive-Mem-Limit", fmt.Sprint(t.MemLimitBytes))
+	}
+	if t.HasOOM {
+		req.Header.Set("X-Archive-OOM-Kills", fmt.Sprint(t.OOMKills))
+	}
+	if t.HasLoad {
+		req.Header.Set("X-Archive-Load-1m", formatLoad1m(t.Load1m))
+	}
+	if t.HasCPU {
+		req.Header.Set("X-Archive-CPU-Pct", fmt.Sprint(t.CPUPct))
+	}
 	return nil
 }
 
