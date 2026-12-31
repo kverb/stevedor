@@ -30,10 +30,11 @@ type assignment struct {
 }
 type agentReport struct {
 	attemptKey
-	Progress *int         `json:"progress,omitempty"`
-	State    string       `json:"state,omitempty"`
-	Reason   string       `json:"reason,omitempty"`
-	Commit   *agentCommit `json:"commit,omitempty"`
+	Progress       *int              `json:"progress,omitempty"`
+	State          string            `json:"state,omitempty"`
+	Reason         string            `json:"reason,omitempty"`
+	Commit         *agentCommit      `json:"commit,omitempty"`
+	DownloadDetail []json.RawMessage `json:"download_detail,omitempty"`
 }
 type agentCommit struct {
 	Prefix   string        `json:"prefix"`
@@ -258,11 +259,13 @@ func (r *rutterClient) advance(id int64) error {
 			reason = "cancelled"
 		}
 		report.State, report.Reason = "failed", reason
+		report.DownloadDetail = loadDownloadDetails(jobID)
 	case state == "committing":
 		report.Commit, e = sealedCommit(jobID)
 		if e != nil {
 			return e
 		}
+		report.DownloadDetail = loadDownloadDetails(jobID)
 	default:
 		if p == nil || time.Now().Before(p.next) {
 			return nil
@@ -366,4 +369,23 @@ func sealedCommit(jobID int) (*agentCommit, error) {
 		}
 	}
 	return &agentCommit{out.Prefix, m}, nil
+}
+
+func loadDownloadDetails(jobID int) []json.RawMessage {
+	if jobID <= 0 {
+		return nil
+	}
+	rows, e := db.Query("SELECT reason FROM events WHERE job=? AND kind='download_detail' ORDER BY id ASC LIMIT 64", jobID)
+	if e != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []json.RawMessage
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) == nil && json.Valid([]byte(raw)) {
+			out = append(out, json.RawMessage(raw))
+		}
+	}
+	return out
 }
