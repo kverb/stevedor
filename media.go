@@ -217,6 +217,13 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 		}
 		return err
 	}
+	var raslSkips int
+	if video.Codec == "hevc" {
+		raslSkips, e = mergeRASLSegments(out)
+		if e != nil {
+			return e
+		}
+	}
 	if _, e = files(out, duration); e != nil {
 		return e
 	}
@@ -238,6 +245,7 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	metadata["format"], _ = json.Marshal(format)
 	metadata["video_duration"], _ = json.Marshal(duration)
 	metadata["stream_selection"], _ = json.Marshal(plan)
+	metadata["rasl_skips"], _ = json.Marshal(raslSkips)
 	metadata["probe"], e = json.Marshal(packaged)
 	if e != nil {
 		return processingAt("package.probe_encode")
