@@ -33,7 +33,7 @@ func makeMedia(t *testing.T, video, audio, subs string, coverFirst, cover, dual 
 	if audio == "truehd" || audio == "dca" {
 		args = append(args, "-ar", "48000", "-ac", "2", "-strict", "-2")
 	}
-	if audio == "flac" {
+	if audio == "flac" || audio == "ac3" {
 		args = append(args, "-ac", "6")
 	}
 	if video == "libaom-av1" {
@@ -229,6 +229,12 @@ func TestPackaging(t *testing.T) {
 					}
 				}
 			}
+			if audio == "ac3" {
+				audio = "eac3"
+				if p.Kept[1].SourceCodec != "ac3" {
+					t.Fatal(p)
+				}
+			}
 			tag := map[string]string{"h264": "avc1", "hevc": "hvc1", "av1": "av01"}[video]
 			if p.Kept[0].Codec != video || p.Kept[0].Tag != tag || p.Kept[1].Codec != audio {
 				t.Fatal(p)
@@ -262,6 +268,9 @@ func TestPackaging(t *testing.T) {
 			}
 			if tc.audio == "flac" && normal.Streams[1].Layout != "5.1" {
 				t.Fatalf("expected 5.1 AAC, got %s", m.Probe)
+			}
+			if tc.audio == "ac3" && normal.Streams[1].Layout != "5.1" && normal.Streams[1].Layout != "5.1(side)" {
+				t.Fatalf("expected 5.1 E-AC3, got %s", m.Probe)
 			}
 			out, e := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,codec_tag_string,sample_rate", "-of", "json", "objects/"+m.Prefix+"playlist.m3u8").CombinedOutput()
 			var got struct {
@@ -323,6 +332,25 @@ func TestFLACSelection(t *testing.T) {
 		plan, err := selectStreams(streams)
 		if err != nil || plan.Kept[1] != (track{Index: 2, Role: "audio", Codec: "aac"}) {
 			t.Fatal(plan, err)
+		}
+	}
+}
+
+func TestAC3Selection(t *testing.T) {
+	video := sourceStream{Index: 0, Type: "video", Codec: "h264"}
+	ac3 := sourceStream{Index: 1, Type: "audio", Codec: "ac3"}
+	ac3.Disposition.Default = 1
+	plan, err := selectStreams([]sourceStream{video, ac3})
+	if err != nil || plan.Kept[1] != (track{Index: 1, Role: "audio", Codec: "eac3", SourceCodec: "ac3"}) {
+		t.Fatal(plan, err)
+	}
+	// E-AC3 and AAC sources are stream-copied unchanged.
+	for _, codec := range []string{"eac3", "aac"} {
+		s := sourceStream{Index: 1, Type: "audio", Codec: codec}
+		s.Disposition.Default = 1
+		plan, err := selectStreams([]sourceStream{video, s})
+		if err != nil || plan.Kept[1] != (track{Index: 1, Role: "audio", Codec: codec}) {
+			t.Fatalf("%s: got %+v, %v", codec, plan.Kept[1], err)
 		}
 	}
 }

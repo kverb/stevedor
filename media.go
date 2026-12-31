@@ -182,6 +182,8 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 		"-map", video.mapping(), "-map", audio.mapping(), "-c:v", "copy")
 	if audio.SourceCodec == "flac" {
 		args = append(args, "-c:a", "aac", "-b:a", "256k")
+	} else if audio.SourceCodec == "ac3" {
+		args = append(args, "-c:a", "eac3", "-b:a", "640k")
 	} else {
 		args = append(args, "-c:a", "copy")
 	}

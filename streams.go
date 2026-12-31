@@ -144,6 +144,12 @@ func selectForLanguage(streams []sourceStream, original string) (streamPlan, err
 				t.SourceCodec = "flac"
 				t.Codec = "aac"
 			}
+			if s.Codec == "ac3" {
+				// AVPlayer rejects plain AC-3 in fMP4; E-AC3 plays on
+				// Apple TV and keeps the source channel layout.
+				t.SourceCodec = "ac3"
+				t.Codec = "eac3"
+			}
 		}
 		plan.Kept = append(plan.Kept, t)
 	}
