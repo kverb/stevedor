@@ -50,3 +50,11 @@ func TestChooseArchiveProfile(t *testing.T) {
 		})
 	}
 }
+
+func TestParseVMAFScore(t *testing.T) {
+	raw := []byte("[Parsed_libvmaf_3 @ 0x7f45cc004740] VMAF score: 97.898232\n")
+	got, ok := parseVMAFScore(raw)
+	if !ok || got < 97.89 || got > 97.90 {
+		t.Fatalf("parseVMAFScore = %v, %v", got, ok)
+	}
+}

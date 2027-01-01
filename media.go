@@ -250,6 +250,10 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 		}
 		metadata["archive_recipe"], _ = json.Marshal(archiveRecipe)
 		if selectedProfile != nil {
+			if mean, minScore, ok := measureArchiveVMAF(ctx, input, src, out); ok {
+				selectedProfile.VMAF = &mean
+				selectedProfile.VMAFMin = &minScore
+			}
 			metadata["archive_profile"], _ = json.Marshal(selectedProfile)
 		}
 	}
