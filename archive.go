@@ -7,11 +7,12 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
 
-const archiveRecipe = "svt-hdr-10-crf22-p5-v2"
+const archiveRecipe = "svt-hdr-10-crf22-p5-v3"
 
 func archiveWorker() bool { return os.Getenv("ARCHIVE_WORKER_ID") != "" }
 
@@ -87,6 +88,33 @@ func archiveVideo(streams []sourceStream, plan *streamPlan) ([]string, error) {
 	v.SourceCodec, v.Codec = v.Codec, "av1"
 	args := []string{"-c:v", "libsvtav1", "-preset", "5", "-crf", "22", "-pix_fmt", "yuv420p10le", "-g", "144", "-svtav1-params", fmt.Sprintf("lp=%d", min(runtime.NumCPU(), 8))}
 	return append(args, colorArgs...), nil
+}
+
+func archiveAudio(streams []sourceStream, plan *streamPlan) []string {
+	a := &plan.Kept[1]
+	src := a.SourceCodec
+	if src == "" {
+		src = a.Codec
+	}
+	var channels int
+	for _, s := range streams {
+		if s.Index == a.Index {
+			channels = s.Channels
+			break
+		}
+	}
+	shouldTranscode := src == "truehd" || src == "dts" || src == "flac" || src == "ac3" || src == "alac" || src == "mlp" || strings.HasPrefix(src, "pcm_")
+	if !shouldTranscode {
+		return []string{"-c:a", "copy"}
+	}
+	a.SourceCodec, a.Codec = src, "eac3"
+	if channels > 6 {
+		return []string{"-c:a", "eac3", "-b:a", "640k", "-ac", "6"}
+	}
+	if channels > 0 && channels <= 2 {
+		return []string{"-c:a", "eac3", "-b:a", "256k"}
+	}
+	return []string{"-c:a", "eac3", "-b:a", "640k"}
 }
 
 func verifyArchive(ctx context.Context, out string) error {

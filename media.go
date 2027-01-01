@@ -186,18 +186,19 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 			return err
 		}
 		args = append(args, enc...)
+		args = append(args, archiveAudio(probe.Streams, &plan)...)
 	} else {
 		args = append(args, "-c:v", "copy")
-	}
-	if audio.SourceCodec == "flac" {
-		args = append(args, "-c:a", "aac", "-b:a", "256k")
-	} else {
-		args = append(args, "-c:a", "copy")
+		if audio.SourceCodec == "flac" {
+			args = append(args, "-c:a", "aac", "-b:a", "256k")
+		} else {
+			args = append(args, "-c:a", "copy")
+		}
 	}
 	if plan.Kept[0].Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
 	}
-	if audio.Codec == "truehd" {
+	if plan.Kept[1].Codec == "truehd" {
 		// FFmpeg 7 marks the MP4 TrueHD sample entry experimental.
 		args = append(args, "-strict", "-2")
 	}
