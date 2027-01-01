@@ -57,6 +57,16 @@ func open() error {
 	}
 	if !hasLanguage {
 		_, err = db.Exec("ALTER TABLE rutter_attempts ADD COLUMN original_language TEXT NOT NULL DEFAULT ''")
+		if err != nil {
+			return err
+		}
+	}
+	var hasAnim bool
+	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('rutter_attempts') WHERE name='is_animation')").Scan(&hasAnim); err != nil {
+		return err
+	}
+	if !hasAnim {
+		_, err = db.Exec("ALTER TABLE rutter_attempts ADD COLUMN is_animation INTEGER NOT NULL DEFAULT 0")
 	}
 	return err
 }

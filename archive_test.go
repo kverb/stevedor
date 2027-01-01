@@ -19,7 +19,7 @@ func TestArchiveAV1(t *testing.T) {
 	}
 }
 func TestArchiveHDR(t *testing.T) {
-	args, e := archiveVideo([]sourceStream{{Transfer: "smpte2084", Primaries: "bt2020", Pixel: "yuv420p10le"}}, &streamPlan{Kept: []track{{}, {Index: 1}}})
+	args, _, e := archiveVideo(t.Context(), nil, "", 0, false, []sourceStream{{Transfer: "smpte2084", Primaries: "bt2020", Pixel: "yuv420p10le"}}, &streamPlan{Kept: []track{{}, {Index: 1}}})
 	if e != nil {
 		t.Fatalf("rejected HDR10: %v", e)
 	}
@@ -31,7 +31,7 @@ func TestArchiveHDR(t *testing.T) {
 	dv.SideData = []struct {
 		Type string `json:"side_data_type"`
 	}{{Type: "DOVI configuration record"}}
-	if _, e := archiveVideo([]sourceStream{dv}, &streamPlan{Kept: []track{{}, {Index: 1}}}); e == nil {
+	if _, _, e := archiveVideo(t.Context(), nil, "", 0, false, []sourceStream{dv}, &streamPlan{Kept: []track{{}, {Index: 1}}}); e == nil {
 		t.Fatal("accepted Dolby Vision")
 	}
 }

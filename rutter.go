@@ -27,6 +27,7 @@ type assignment struct {
 	Name             string `json:"nzb_name"`
 	XML              string `json:"nzb_xml"`
 	OriginalLanguage string `json:"original_language,omitempty"`
+	IsAnimation      bool   `json:"is_animation,omitempty"`
 }
 type agentReport struct {
 	attemptKey
@@ -153,8 +154,12 @@ func (r *rutterClient) poll() error {
 			if a.Attempt == "" || len(a.Attempt) > 256 || a.Generation <= 0 || a.Request <= 0 {
 				return errors.New("invalid assignment identity")
 			}
-			if _, e := db.Exec(`INSERT INTO rutter_attempts(origin,attempt,generation,request_id,nzb,original_language)
-    VALUES(?,?,?,?,?,?) ON CONFLICT(origin,attempt,generation) DO NOTHING`, r.origin, a.Attempt, a.Generation, a.Request, a.XML, a.OriginalLanguage); e != nil {
+			anim := 0
+			if a.IsAnimation {
+				anim = 1
+			}
+			if _, e := db.Exec(`INSERT INTO rutter_attempts(origin,attempt,generation,request_id,nzb,original_language,is_animation)
+    VALUES(?,?,?,?,?,?,?) ON CONFLICT(origin,attempt,generation) DO NOTHING`, r.origin, a.Attempt, a.Generation, a.Request, a.XML, a.OriginalLanguage, anim); e != nil {
 				return e
 			}
 		}

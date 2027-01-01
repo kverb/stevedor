@@ -180,11 +180,13 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	args = append(args, input...)
 	args = append(args, "-i", src,
 		"-map", video.mapping(), "-map", audio.mapping())
+	var selectedProfile *archiveProfile
 	if archiveWorker() {
-		enc, err := archiveVideo(probe.Streams, &plan)
+		enc, prof, err := archiveVideo(ctx, input, src, duration, j.isAnimation, probe.Streams, &plan)
 		if err != nil {
 			return err
 		}
+		selectedProfile = &prof
 		args = append(args, enc...)
 		args = append(args, archiveAudio(probe.Streams, &plan)...)
 	} else {
@@ -247,6 +249,9 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 			return e
 		}
 		metadata["archive_recipe"], _ = json.Marshal(archiveRecipe)
+		if selectedProfile != nil {
+			metadata["archive_profile"], _ = json.Marshal(selectedProfile)
+		}
 	}
 	format["filename"], _ = json.Marshal(filename)
 	metadata["format"], _ = json.Marshal(format)

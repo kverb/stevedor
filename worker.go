@@ -27,6 +27,7 @@ type job struct {
 	id, gen                        int
 	attempt, acq, nzb, dir, prefix string
 	sourceName, originalLanguage   string
+	isAnimation                    bool
 }
 
 var stopped = errors.New("control_stop")

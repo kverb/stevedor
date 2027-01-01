@@ -39,7 +39,7 @@ func remoteFixture(t *testing.T, h http.Handler) *rutterClient {
 	return r
 }
 func workerFixture(xml string) *simulatedWorker {
-	return &simulatedWorker{token: "fixture", offer: assignment{attemptKey{"opaque/id", 7}, 42, "fixture.nzb", xml, "ja"}}
+	return &simulatedWorker{token: "fixture", offer: assignment{attemptKey{"opaque/id", 7}, 42, "fixture.nzb", xml, "ja", false}}
 }
 func remoteCheck(t *testing.T, q, want string) {
 	t.Helper()

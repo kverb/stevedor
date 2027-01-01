@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const archiveRecipe = "svt-hdr-10-crf22-p5-v3"
+const archiveRecipe = "svt-hdr-10-adaptive-v4"
 
 func archiveWorker() bool { return os.Getenv("ARCHIVE_WORKER_ID") != "" }
 
@@ -52,42 +52,55 @@ func packageTimeout() time.Duration {
 	return 4 * time.Hour
 }
 
-func archiveVideo(streams []sourceStream, plan *streamPlan) ([]string, error) {
+func archiveVideo(ctx context.Context, input []string, src string, duration float64, isAnimation bool, streams []sourceStream, plan *streamPlan) ([]string, archiveProfile, error) {
 	v := &plan.Kept[0]
 	var colorArgs []string
+	var isHDR bool
 	for _, s := range streams {
 		if s.Index == plan.Kept[1].Index && s.alternateAudio() {
-			return nil, errors.New("archive_alternate_audio")
+			return nil, archiveProfile{}, errors.New("archive_alternate_audio")
 		}
 		if s.Index != v.Index {
 			continue
 		}
 		if s.Interlaced != "progressive" && s.Interlaced != "" {
-			return nil, errors.New("archive_unsupported_video")
+			return nil, archiveProfile{}, errors.New("archive_unsupported_video")
 		}
 		for _, d := range s.SideData {
 			if d.Type == "DOVI configuration record" {
-				return nil, errors.New("archive_dolby_vision")
+				return nil, archiveProfile{}, errors.New("archive_dolby_vision")
 			}
 		}
 		switch s.Transfer {
 		case "smpte2084":
+			isHDR = true
 			colorArgs = []string{"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"}
 		case "arib-std-b67":
+			isHDR = true
 			colorArgs = []string{"-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc"}
 		case "bt709", "smpte170m":
 			// SDR: keep existing behavior.
 		case "":
 			if s.Pixel != "yuv420p" && s.Primaries == "bt2020" {
-				return nil, errors.New("archive_unsupported_video")
+				return nil, archiveProfile{}, errors.New("archive_unsupported_video")
 			}
 		default:
-			return nil, errors.New("archive_unsupported_video")
+			return nil, archiveProfile{}, errors.New("archive_unsupported_video")
 		}
 	}
+	prof := probeArchiveProfile(ctx, input, src, duration, isAnimation, isHDR)
 	v.SourceCodec, v.Codec = v.Codec, "av1"
-	args := []string{"-c:v", "libsvtav1", "-preset", "5", "-crf", "22", "-pix_fmt", "yuv420p10le", "-g", "144", "-svtav1-params", fmt.Sprintf("lp=%d", min(runtime.NumCPU(), 8))}
-	return append(args, colorArgs...), nil
+	svtParams := fmt.Sprintf("lp=%d:enable-qm=1:qm-min=0:film-grain=%d:film-grain-denoise=%d",
+		min(runtime.NumCPU(), 8), prof.FilmGrain, prof.GrainDenoise)
+	args := []string{
+		"-c:v", "libsvtav1",
+		"-preset", fmt.Sprint(prof.Preset),
+		"-crf", fmt.Sprint(prof.CRF),
+		"-pix_fmt", "yuv420p10le",
+		"-g", "144",
+		"-svtav1-params", svtParams,
+	}
+	return append(args, colorArgs...), prof, nil
 }
 
 func archiveAudio(streams []sourceStream, plan *streamPlan) []string {
