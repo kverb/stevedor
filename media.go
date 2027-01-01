@@ -225,7 +225,14 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 		}
 	}
 	if _, e = files(out, duration); e != nil {
-		return e
+		var mismatch *failureDetail
+		if !errors.As(e, &mismatch) || mismatch.Site != "playlist.duration" || mismatch.PlaylistSeconds >= duration || duration != containerDuration {
+			return e
+		}
+		duration = probeTail(ctx, input, src, probe.Streams, video.Index, audio.Index, containerDuration, mismatch.PlaylistSeconds)
+		if _, e = files(out, duration); e != nil {
+			return e
+		}
 	}
 	j.progress.update(packagingStage, 1, 1)
 	packaged, e := probePackage(ctx, out, &plan)

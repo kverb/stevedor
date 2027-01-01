@@ -14,8 +14,15 @@ import (
 // track accounts for the tail. Missing or inconclusive evidence keeps
 // the original truncation check. Matroska often omits stream durations.
 func videoDuration(ctx context.Context, input []string, src string, streams []sourceStream, video int, duration float64) float64 {
+	return probeTail(ctx, input, src, streams, video, -1, duration, duration)
+}
+
+// For an unexpectedly short playlist, seek relative to its observed end.
+// A subtitle can outlast both media tracks by several minutes. Require
+// independent packet evidence from all three tracks before accepting it.
+func probeTail(ctx context.Context, input []string, src string, streams []sourceStream, video, selectedAudio int, duration, end float64) float64 {
 	const tail = 120
-	args := []string{"-v", "error", "-read_intervals", strconv.FormatFloat(max(0, duration-tail), 'f', 6, 64) + "%", "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0"}
+	args := []string{"-v", "error", "-read_intervals", strconv.FormatFloat(max(0, end-tail), 'f', 6, 64) + "%", "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0"}
 	args = append(args, input...)
 	cmd := tool(ctx, "ffprobe", append(args, src)...)
 	pipe, err := cmd.StdoutPipe()
@@ -25,12 +32,16 @@ func videoDuration(ctx context.Context, input []string, src string, streams []so
 	r := &io.LimitedReader{R: pipe, N: 4 << 20}
 	scan := bufio.NewScanner(r)
 	audio := map[int]bool{}
+	subtitles := map[int]bool{}
 	for _, s := range streams {
+		if s.Type == "subtitle" {
+			subtitles[s.Index] = true
+		}
 		if s.Type == "audio" {
 			audio[s.Index] = true
 		}
 	}
-	var videoEnd, audioEnd float64
+	var videoEnd, audioEnd, selectedEnd, subtitleEnd float64
 	for scan.Scan() {
 		fields := strings.SplitN(scan.Text(), ",", 4)
 		if len(fields) < 3 {
@@ -49,13 +60,22 @@ func videoDuration(ctx context.Context, input []string, src string, streams []so
 			videoEnd = max(videoEnd, pts+d)
 		} else if audio[i] {
 			audioEnd = max(audioEnd, pts+d)
+			if i == selectedAudio {
+				selectedEnd = max(selectedEnd, pts+d)
+			}
+		} else if subtitles[i] && pts <= end && d > 0 {
+			subtitleEnd = max(subtitleEnd, pts+d)
 		}
 	}
 	pipe.Close()
 	if cmd.Wait() != nil || r.N == 0 || scan.Err() != nil {
 		return duration
 	}
-	if videoEnd > 0 && videoEnd >= duration-tail && duration-videoEnd > 1 && math.Abs(audioEnd-duration) <= 1 {
+	explained := math.Abs(audioEnd-duration) <= 1
+	if selectedAudio >= 0 {
+		explained = math.Abs(subtitleEnd-duration) <= 1 && math.Abs(selectedEnd-videoEnd) <= 1 && math.Abs(end-videoEnd) <= 1
+	}
+	if videoEnd > 0 && videoEnd >= end-tail && duration-videoEnd > 1 && explained {
 		// A stated video length longer than the observed packets may
 		// indicate a damaged tail, even if audio continues to the end.
 		for _, s := range streams {

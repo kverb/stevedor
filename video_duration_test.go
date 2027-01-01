@@ -51,3 +51,31 @@ func TestAudioTail(t *testing.T) {
 		})
 	}
 }
+
+func TestSubtitleTail(t *testing.T) {
+	fixture(t)
+	accept(t, assign())
+	if err := os.WriteFile("tail.srt", []byte("1\n00:00:01,000 --> 00:05:29,000\nEnding\n\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:size=128x72:rate=24:duration=24", "-f", "lavfi", "-i", "anullsrc=sample_rate=48000:duration=24", "-i", "tail.srt", "-c:v", "libx264", "-g", "144", "-c:a", "aac", "-c:s", "srt", "tail.mkv")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	j := job{id: 1}
+	if err := j.packageFile(t.Context(), "tail.mkv", "built"); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.seal("built"); err != nil {
+		t.Fatal(err)
+	}
+	streams := []sourceStream{{Index: 0, Type: "video"}, {Index: 1, Type: "audio"}, {Index: 2, Type: "subtitle"}}
+	for _, end := range []float64{12, 24} {
+		if end == 24 {
+			streams[0].Tags.Duration = "00:05:29.000"
+		}
+		if got := probeTail(t.Context(), nil, "tail.mkv", streams, 0, 1, 329, end); got != 329 {
+			t.Fatal("accepted truncated video", got)
+		}
+	}
+}
