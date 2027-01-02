@@ -49,17 +49,39 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 	}
 	// Complete RAR sets retain their inline verification path. All
 	// protected volumes must be present before solving a damaged set.
+	ranParity := false
 	if len(j.incomplete) > 0 || (j.volumes == 0 || m.rawStem != "") && len(m.pars) > 0 {
 		j.progress.update(verifying, 1, 2)
 		if e := j.recover(m); e != nil {
 			return "", "", e
 		}
+		ranParity = true
 	}
 	if m.rawStem != "" && len(m.pars) == 0 {
 		if e := joinMKV(src, j.volumes, 0); e != nil {
 			return "", "", e
 		}
 	}
+	for attempt := 0; attempt < 2; attempt++ {
+		path, member, err := j.extractAcquired(m, src)
+		if err == nil {
+			return path, member, nil
+		}
+		// If a multi-volume RAR/7z failed extraction without prior PAR2 check
+		// (e.g. posted corruption or bad CRC despite clean yEnc), fall back to
+		// PAR2 repair once and retry extraction.
+		if attempt == 0 && !ranParity && len(m.pars) > 0 && !errors.Is(err, password) && !errors.Is(err, stopped) {
+			j.progress.update(verifying, 1, 2)
+			ranParity = true
+			if recErr := j.recover(m); recErr == nil {
+				continue
+			}
+		}
+		return "", "", err
+	}
+	return "", "", corrupt
+}
+func (j *job) extractAcquired(m manifest, src string) (string, string, error) {
 	if j.volumes > 0 && m.rawStem == "" {
 		src = archivePath(src, 1, m.legacyStem != "", m.seven != "")
 	}
