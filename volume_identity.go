@@ -130,30 +130,49 @@ func (j job) resolveVolumes(m *manifest) error {
 		}
 		return unresolvedArchive("archive.no_index")
 	}
-	// Limit the probe to the smallest advertised index and the first
-	// article per file. The normal downloader still verifies every volume.
-	idx := m.parityOrder()[0]
-	j.slot = 1024 + idx
-	sections := append([]segment(nil), m.pars[idx]...)
-	sort.Slice(sections, func(i, k int) bool { return sections[i].Number < sections[k].Number })
-	var data []byte
-	var total int64
-	for _, s := range sections {
-		p, e := read(s)
-		if e != nil {
-			return e
+	// Try advertised PAR2 indexes in order so an unrelated sample.par2 or
+	// subs.par2 doesn't shadow the main release's PAR2 index.
+	var lastErr error = insufficient
+	tried := 0
+	for _, idx := range m.parityOrder() {
+		if tried >= 8 {
+			break
 		}
-		if p.start != int64(len(data)) || p.total > 8<<20 || (total != 0 && total != p.total) {
-			return insufficient
+		tried++
+		j.slot = 1024 + idx
+		sections := append([]segment(nil), m.pars[idx]...)
+		sort.Slice(sections, func(i, k int) bool { return sections[i].Number < sections[k].Number })
+		var data []byte
+		var total int64
+		ok := true
+		for _, s := range sections {
+			p, e := read(s)
+			if e != nil {
+				j.slot = 0
+				return e
+			}
+			if p.start != int64(len(data)) || p.total > 8<<20 || (total != 0 && total != p.total) {
+				ok = false
+				break
+			}
+			total = p.total
+			data = append(data, p.data...)
 		}
-		total = p.total
-		data = append(data, p.data...)
+		j.slot = 0
+		if !ok || int64(len(data)) != total {
+			continue
+		}
+		index := archiveIndex(data)
+		if len(index) == 0 {
+			continue
+		}
+		if e := m.bindVolumes(index, read); e == nil {
+			return nil
+		} else {
+			lastErr = e
+		}
 	}
-	if int64(len(data)) != total {
-		return insufficient
-	}
-	j.slot = 0
-	return m.bindVolumes(archiveIndex(data), read)
+	return lastErr
 }
 
 func (m *manifest) bindVolumes(index map[volumeID]string, read func(segment) (part, error)) error {

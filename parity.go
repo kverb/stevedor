@@ -133,6 +133,7 @@ func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) 
 	defer p.close()
 	d := &p.detail
 	var needed int
+	var lastMismatch error
 	for _, i := range m.parityOrder() {
 		metadata := p.set == nil
 		var remaining *int64
@@ -170,6 +171,14 @@ func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) 
 		if e = p.load(path); e == insufficient {
 			continue
 		} else if e != nil {
+			// Another PAR2 set in the same NZB (e.g. sample.par2 or subs.par2)
+			// won't match our feature/volume names or count. Skip it and try the
+			// next PAR2 file before failing.
+			if pf, ok := e.(*parityFailure); ok && metadata && (pf.Limit == "file_name" || pf.Limit == "file_count") {
+				copyPF := *pf
+				lastMismatch = &copyPF
+				continue
+			}
 			return e
 		}
 		if metadata {
@@ -183,6 +192,9 @@ func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) 
 		}
 	}
 	if p.set == nil {
+		if lastMismatch != nil {
+			return lastMismatch
+		}
 		return p.reject("metadata")
 	}
 	return p.reject("recovery_packets_insufficient")

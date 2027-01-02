@@ -93,12 +93,22 @@ func (p *paritySet) load(path string) error {
 	type packets struct{ desc, ifsc []byte }
 	var files map[[16]byte]*packets
 	var setID [16]byte
-	if p.set != nil {
+	isNew := p.set == nil
+	if !isNew {
 		setID = p.set.SetID
+	}
+	failNew := func(limit string) error {
+		if isNew {
+			p.set = nil
+			p.detail.Packets = 0
+			p.detail.Slices = 0
+			p.detail.FileSize = 0
+		}
+		return p.reject(limit)
 	}
 	// Packets may precede Main. Index the critical packet views first, then
 	// match them by set and file ID, ignoring unrelated recovery sets.
-	if p.set == nil {
+	if isNew {
 		for pkt := range parityPackets(data) {
 			if pkt.Type == par2.TypeMain && len(pkt.Body) >= 12 {
 				main = pkt.Body
@@ -179,7 +189,7 @@ func (p *paritySet) load(path string) error {
 				name = p.matchExtra(posted, binary.LittleEndian.Uint64(desc[48:]))
 			}
 			if name == "" || names[name] {
-				return p.reject("file_name")
+				return failNew("file_name")
 			}
 		}
 		if p.rawStem != "" {
@@ -188,11 +198,11 @@ func (p *paritySet) load(path string) error {
 			} else {
 				stem, n := rawVolume(posted)
 				if p.detail.Files != p.volumes || !strings.EqualFold(stem, p.rawStem) || n < 1 || n > p.volumes {
-					return p.reject("file_name")
+					return failNew("file_name")
 				}
 				name = rawPath("source", n)
 				if names[name] {
-					return p.reject("file_name")
+					return failNew("file_name")
 				}
 			}
 		} else if p.volumes > 0 {
@@ -224,7 +234,7 @@ func (p *paritySet) load(path string) error {
 				name = p.matchExtra(posted, binary.LittleEndian.Uint64(desc[48:]))
 			}
 			if name == "" || names[name] {
-				return p.reject("file_name")
+				return failNew("file_name")
 			}
 		}
 		names[name] = true
@@ -232,7 +242,7 @@ func (p *paritySet) load(path string) error {
 		size := binary.LittleEndian.Uint64(desc[48:])
 		p.detail.FileSize += size
 		if (len(ifsc)-16)%20 != 0 || p.detail.Slices > maxSourceSlices {
-			return p.reject("slice_count")
+			return failNew("slice_count")
 		}
 		d := &par2.FileDesc{ID: [16]byte(desc), MD5: [16]byte(desc[16:]), MD516k: [16]byte(desc[32:]), Size: size, Name: name}
 		for b := ifsc[16:]; len(b) > 0; b = b[20:] {
@@ -241,7 +251,7 @@ func (p *paritySet) load(path string) error {
 		p.set.Files = append(p.set.Files, d)
 	}
 	if p.volumes == 0 && !names["source"] {
-		return p.reject("file_name")
+		return failNew("file_name")
 	}
 	for _, h := range p.holes {
 		if !p.joined && !names[h.detail.File] {
