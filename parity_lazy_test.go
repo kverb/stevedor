@@ -80,9 +80,9 @@ func TestLazyParity(t *testing.T) {
 		{"intact-vol-only", 0, vols, []string{first}, ""},
 		{"intact-index", 0, append(slices.Clone(vols), index), []string{index}, ""},
 		{"damaged-vol-only", 2, vols, []string{first, second}, ""},
-		{"damaged-index", 2, append(slices.Clone(vols), index), []string{index, first, second}, ""},
+		{"damaged-index", 2, append(slices.Clone(vols), index), []string{index, large[0]}, ""},
 		{"insufficient", 2, []string{index, first}, []string{index, first}, "recovery_packets_insufficient"},
-		{"over-budget", 3, append(slices.Clone(vols), index), []string{index, first, second, third}, "fetched_for_repair"},
+		{"over-budget", 3, append(slices.Clone(vols), index), []string{index, large[0], first}, "fetched_for_repair"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := bytes.Clone(good)
@@ -141,7 +141,7 @@ func TestLazyParity(t *testing.T) {
 					t.Fatal(err)
 				}
 				var fields map[string]any
-				if reason != "par2_unsupported" || json.Unmarshal([]byte(raw), &fields) != nil || fields["fetched_for_repair"] != float64(sizes[first]+sizes[second]) || fields["budget"] != float64(len(good)) || fields["requested_bytes"] != float64(sizes[third]) {
+				if reason != "par2_unsupported" || json.Unmarshal([]byte(raw), &fields) != nil || fields["fetched_for_repair"] != float64(sizes[large[0]]) || fields["budget"] != float64(len(good)) || fields["requested_bytes"] != float64(sizes[first]) {
 					t.Fatal(reason, raw)
 				}
 			}
