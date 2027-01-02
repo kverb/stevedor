@@ -31,6 +31,8 @@ sudoedit /etc/stevedor/agent.env
 
 Set `NNTP_ADDR` (host and TLS port), `NNTP_USER` and `NNTP_PASS`. For remote Rutter jobs, set the HTTPS `RUTTER_URL`, `RUTTER_AGENT_TOKEN`, HTTPS `S3_ENDPOINT`, `S3_BUCKET`, `S3_KEY` and `S3_SECRET`. Leave the Rutter fields empty to disable polling. For standalone use, set `BACKEND=native` for local dispatch and leave `S3_ENDPOINT` empty to write to `./objects`.
 
+Set `S3_UPLOAD_WORKERS` to tune parallel object uploads (default 8, maximum 16). Use 1 for sequential transfers. Every PUT is verified before recording a receipt. Resumed uploads check existing objects first. The playlist and package metadata follow all verified media.
+
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now stevedor

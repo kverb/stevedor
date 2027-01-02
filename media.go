@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -372,39 +374,105 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	var total, uploaded int64
-	for _, o := range m.Files {
-		total += o.Bytes
+	// Even a rebuilt package may have an earlier partial upload if a
+	// checkpoint file was lost. Check before recording this transition.
+	var resume bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM events WHERE job=? AND kind='upload')", j.id).Scan(&resume); err != nil {
+		return "", err
 	}
-	j.progress.update(uploading, 0, total)
 	if e = j.stage("upload"); e != nil {
 		return "", e
 	}
-	s3c, hasS3, s3Err := configuredS3Client()
-	if hasS3 && s3Err != nil {
-		return "", newUploadFailure("", j.prefix, 0, 0, "config", s3Err)
+	c, remote, err := configuredS3Client()
+	if err != nil {
+		return "", newUploadFailure("", j.prefix, 0, 0, "config", err)
 	}
-	for _, o := range m.Files {
-		if e = j.active(); e != nil {
-			return "", e
-		}
-		name, digest, size := o.Name, o.SHA256, o.Bytes
-		path := out + "/" + name
-		if hasS3 {
-			e = putS3(ctx, s3c, name, j.prefix+name, path, digest, size)
-		} else {
-			e = putLocal(name, j.prefix+name, path, digest, size)
-		}
-		if e != nil {
-			return "", e
-		}
-		uploaded += size
-		j.progress.update(uploading, uploaded, total)
-		if _, e = db.Exec("INSERT OR REPLACE INTO receipts VALUES(?,?,?,?)", j.id, name, digest, size); e != nil {
-			return "", e
-		}
+	workers := 1
+	if remote {
+		defer c.http.CloseIdleConnections()
+		workers = uploadWorkers()
+	}
+	if err := j.uploadPackage(ctx, c, out, m.Files, workers, resume); err != nil {
+		return "", err
 	}
 	return string(b), nil
+}
+
+func uploadWorkers() int {
+	n := number(os.Getenv("S3_UPLOAD_WORKERS"))
+	if n < 1 {
+		return 8
+	}
+	return int(min(n, 16))
+}
+
+func (j job) uploadPackage(ctx context.Context, c *s3Client, dir string, files []object, workers int, resume bool) error {
+	var total int64
+	for _, o := range files {
+		total += o.Bytes
+	}
+	var uploaded atomic.Int64
+	j.progress.update(uploading, 0, total)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	send := func(o object) error {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if err := j.active(); err != nil {
+			return err
+		}
+		path, key := dir+"/"+o.Name, j.prefix+o.Name
+		var err error
+		if c != nil {
+			err = uploadS3Object(ctx, c, o.Name, key, path, o.SHA256, o.Bytes, resume)
+		} else {
+			err = putLocal(o.Name, key, path, o.SHA256, o.Bytes)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err = db.Exec("INSERT OR REPLACE INTO receipts VALUES(?,?,?,?)", j.id, o.Name, o.SHA256, o.Bytes); err != nil {
+			return err
+		}
+		j.progress.update(uploading, uploaded.Add(o.Bytes), total)
+		return nil
+	}
+	// seal writes the playlist and package metadata last. Keep both behind
+	// a barrier so a partial upload never advertises missing segments.
+	split := len(files)
+	for i, o := range files {
+		if o.Name == "playlist.m3u8" || o.Name == "package.json" {
+			split = i
+			break
+		}
+	}
+	var wg sync.WaitGroup
+	var next atomic.Int64
+	for range min(workers, split) {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= split {
+					return
+				}
+				if err := send(files[i]); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	for _, o := range files[split:] {
+		if err := send(o); err != nil {
+			return err
+		}
+	}
+	return context.Cause(ctx)
 }
 
 func contentTypeForPath(path string) string {
@@ -466,18 +534,24 @@ func putLocal(name, key, path, digest string, size int64) error {
 }
 
 func putS3(ctx context.Context, c *s3Client, name, key, path, digest string, size int64) error {
+	return uploadS3Object(ctx, c, name, key, path, digest, size, true)
+}
+
+func uploadS3Object(ctx context.Context, c *s3Client, name, key, path, digest string, size int64, resume bool) error {
 	f, e := os.Open(path)
 	if e != nil {
 		return newUploadFailure(name, key, size, 0, "open", e)
 	}
 	defer f.Close()
 
-	// Pre-check HEAD to skip already-committed files on retry/resume.
-	// Any error here (404 or transient) simply falls through to PUT.
-	if n, h, e := c.head(ctx, key); e == nil && n == size && h == digest {
-		return nil
+	// A newly sealed attempt owns a fresh prefix. Only a previously sealed
+	// package can have objects from an interrupted upload.
+	if resume {
+		// Any error here (404 or transient) simply falls through to PUT.
+		if n, h, e := c.head(ctx, key); e == nil && n == size && h == digest {
+			return nil
+		}
 	}
-
 	ct := contentTypeForPath(path)
 	objURL := c.objectURL(key)
 
