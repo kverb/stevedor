@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -104,8 +107,71 @@ func archiveVideo(ctx context.Context, input []string, src string, duration floa
 	return append(args, colorArgs...), prof, nil
 }
 
-func archiveAudio(streams []sourceStream, plan *streamPlan) []string {
-	a := &plan.Kept[1]
+var (
+	commentaryTitle = regexp.MustCompile(`(?i)\bcommentary\b`)
+	audioDescTitle  = regexp.MustCompile(`(?i)\b(audio[ ._-]*description|descriptive[ ._-]*audio)\b`)
+)
+
+func (s sourceStream) isAudioDescription() bool {
+	return s.Disposition.VisualImpaired != 0 || s.Disposition.Descriptions != 0 || audioDescTitle.MatchString(s.Tags.Title)
+}
+
+func (s sourceStream) isCommentary() bool {
+	return s.Disposition.Comment != 0 || commentaryTitle.MatchString(s.Tags.Title)
+}
+
+// selectArchiveExtraAudio appends secondary English, original-language, and
+// commentary audio tracks to plan.Kept while dropping foreign dubs and audio
+// description tracks.
+func selectArchiveExtraAudio(streams []sourceStream, plan *streamPlan, original string) {
+	origLang := audioLanguage(original)
+	primaryLang := plan.Kept[1].Language
+	primaryIdx := plan.Kept[1].Index
+	keepIdx := map[int]bool{}
+	for _, s := range streams {
+		if s.Type != "audio" || s.Index == primaryIdx {
+			continue
+		}
+		if s.isAudioDescription() {
+			continue
+		}
+		if !(s.Codec == "flac" || s.Codec == "alac" || s.Codec == "mlp" || strings.HasPrefix(s.Codec, "pcm_") || slices.Contains(copyAudioCodecs, s.Codec)) {
+			continue
+		}
+		lang := audioLanguage(s.Tags.Language)
+		isAllowedLang := lang == "en" || (origLang != "" && lang == origLang) || (primaryLang != "" && lang == primaryLang)
+		isComment := s.isCommentary()
+		// Keep English/original-language tracks and untagged commentaries; drop clear foreign dubs.
+		if !isAllowedLang && !(isComment && lang == "") {
+			continue
+		}
+		t := track{
+			Index:    s.Index,
+			Codec:    s.Codec,
+			Role:     "audio",
+			Language: lang,
+			Name:     strings.TrimSpace(s.Tags.Title),
+			Comment:  isComment,
+		}
+		if s.Codec == "flac" {
+			t.SourceCodec = "flac"
+			t.Codec = "aac"
+		}
+		plan.Kept = append(plan.Kept, t)
+		keepIdx[s.Index] = true
+	}
+	if len(keepIdx) > 0 {
+		filtered := plan.Dropped[:0]
+		for _, d := range plan.Dropped {
+			if !keepIdx[d.Index] {
+				filtered = append(filtered, d)
+			}
+		}
+		plan.Dropped = filtered
+	}
+}
+
+func archiveAudioTrack(outIdx int, streams []sourceStream, a *track) []string {
 	src := a.SourceCodec
 	if src == "" {
 		src = a.Codec
@@ -117,23 +183,97 @@ func archiveAudio(streams []sourceStream, plan *streamPlan) []string {
 			break
 		}
 	}
+	cFlag := fmt.Sprintf("-c:a:%d", outIdx)
+	bFlag := fmt.Sprintf("-b:a:%d", outIdx)
+	acFlag := fmt.Sprintf("-ac:a:%d", outIdx)
+	if a.Comment {
+		a.SourceCodec, a.Codec = src, "aac"
+		args := []string{cFlag, "aac", bFlag, "128k"}
+		if channels > 2 {
+			args = append(args, acFlag, "2")
+		}
+		return args
+	}
 	shouldTranscode := src == "truehd" || src == "dts" || src == "flac" || src == "ac3" || src == "alac" || src == "mlp" || strings.HasPrefix(src, "pcm_")
 	if !shouldTranscode {
-		return []string{"-c:a", "copy"}
+		return []string{cFlag, "copy"}
 	}
 	a.SourceCodec, a.Codec = src, "eac3"
 	if channels > 6 {
-		return []string{"-c:a", "eac3", "-b:a", "640k", "-ac", "6"}
+		return []string{cFlag, "eac3", bFlag, "640k", acFlag, "6"}
 	}
 	if channels > 0 && channels <= 2 {
-		return []string{"-c:a", "eac3", "-b:a", "256k"}
+		return []string{cFlag, "eac3", bFlag, "256k"}
 	}
-	return []string{"-c:a", "eac3", "-b:a", "640k"}
+	return []string{cFlag, "eac3", bFlag, "640k"}
+}
+
+func archiveAudio(streams []sourceStream, plan *streamPlan) []string {
+	var args []string
+	for i := 1; i < len(plan.Kept); i++ {
+		args = append(args, archiveAudioTrack(i-1, streams, &plan.Kept[i])...)
+	}
+	return args
+}
+
+func archiveVarStreamMap(plan streamPlan) string {
+	var parts []string
+	for i := 1; i < len(plan.Kept); i++ {
+		a := plan.Kept[i]
+		idx := i - 1
+		def := "no"
+		if idx == 0 {
+			def = "yes"
+		}
+		lang := a.Language
+		if lang == "" {
+			lang = "und"
+		}
+		parts = append(parts, fmt.Sprintf("a:%d,agroup:aud,default:%s,language:%s,name:audio-%d", idx, def, lang, idx))
+	}
+	parts = append(parts, "v:0,agroup:aud,name:video")
+	return strings.Join(parts, " ")
+}
+
+func labelMasterPlaylist(dir string, plan streamPlan) error {
+	if len(plan.Kept) <= 2 {
+		return nil
+	}
+	plPath := filepath.Join(dir, "playlist.m3u8")
+	raw, err := os.ReadFile(plPath)
+	if err != nil {
+		return err
+	}
+	text := string(raw)
+	for i := 1; i < len(plan.Kept); i++ {
+		a := plan.Kept[i]
+		idx := i - 1
+		label := a.Name
+		if label == "" {
+			if a.Comment {
+				label = fmt.Sprintf("Commentary %d", idx)
+			} else if a.Language != "" {
+				label = strings.ToUpper(a.Language)
+			} else {
+				label = fmt.Sprintf("Audio %d", idx+1)
+			}
+		}
+		label = strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(label)
+		oldToken := fmt.Sprintf(`NAME="audio_%d"`, idx)
+		newToken := fmt.Sprintf(`NAME="%s"`, label)
+		if idx == 0 {
+			newToken += ",AUTOSELECT=YES"
+		} else {
+			newToken += ",AUTOSELECT=NO"
+		}
+		text = strings.Replace(text, oldToken, newToken, 1)
+	}
+	return os.WriteFile(plPath, []byte(text), 0600)
 }
 
 func verifyArchive(ctx context.Context, out string) error {
 	// Read every frame from the actual local playlist before sealing or uploading.
-	if tool(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i", out+"/playlist.m3u8", "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-").Run() != nil {
+	if tool(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i", out+"/playlist.m3u8", "-map", "0:v:0", "-map", "0:a", "-f", "null", "-").Run() != nil {
 		return errors.New("archive_decode_failed")
 	}
 	return nil

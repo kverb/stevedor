@@ -35,19 +35,37 @@ func probePackage(ctx context.Context, out string, plan *streamPlan) (rec, error
 		return nil, processingAt("package.playlist_probe_json")
 	}
 	streams := asArr(root["streams"])
-	if len(streams) != 2 {
+	if len(streams) != len(plan.Kept) {
 		return nil, errors.New("package_stream_mismatch")
 	}
-	for i, item := range streams {
+	// Master playlists list audio renditions before video, so match video and
+	// audio streams independently while preserving order within each role.
+	var videos, audios []rec
+	for _, item := range streams {
 		s := asRec(item)
-		kept := &plan.Kept[i]
-		if s["codec_type"] != kept.Role || s["codec_name"] != kept.Codec {
+		switch s["codec_type"] {
+		case "video":
+			videos = append(videos, s)
+		case "audio":
+			audios = append(audios, s)
+		}
+	}
+	if len(videos) != 1 || len(audios) != len(plan.Kept)-1 {
+		return nil, errors.New("package_stream_mismatch")
+	}
+	if videos[0]["codec_name"] != plan.Kept[0].Codec {
+		return nil, errors.New("package_codec_mismatch")
+	}
+	plan.Kept[0].Tag, _ = asStr(videos[0]["codec_tag_string"])
+	if plan.Kept[0].Tag != videoTags[plan.Kept[0].Codec] {
+		return nil, errors.New("package_video_tag_mismatch")
+	}
+	for i, s := range audios {
+		kept := &plan.Kept[i+1]
+		if s["codec_name"] != kept.Codec {
 			return nil, errors.New("package_codec_mismatch")
 		}
 		kept.Tag, _ = asStr(s["codec_tag_string"])
-		if kept.Role == "video" && kept.Tag != videoTags[kept.Codec] {
-			return nil, errors.New("package_video_tag_mismatch")
-		}
 	}
 	return normaliseProbe(root, nil), nil
 }

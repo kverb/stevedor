@@ -173,13 +173,18 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	if e = os.MkdirAll(out, 0700); e != nil {
 		return e
 	}
+	if archiveWorker() {
+		selectArchiveExtraAudio(probe.Streams, &plan, j.originalLanguage)
+	}
 	video, audio := plan.Kept[0], plan.Kept[1]
 	containerDuration := duration
 	duration = videoDuration(ctx, input, src, probe.Streams, video.Index, duration)
 	args := []string{"-nostdin", "-v", "error", "-xerror"}
 	args = append(args, input...)
-	args = append(args, "-i", src,
-		"-map", video.mapping(), "-map", audio.mapping())
+	args = append(args, "-i", src)
+	for _, k := range plan.Kept {
+		args = append(args, "-map", k.mapping())
+	}
 	var selectedProfile *archiveProfile
 	if archiveWorker() {
 		enc, prof, err := archiveVideo(ctx, input, src, duration, j.isAnimation, probe.Streams, &plan)
@@ -200,15 +205,27 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	if plan.Kept[0].Codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
 	}
-	if plan.Kept[1].Codec == "truehd" {
-		// FFmpeg 7 marks the MP4 TrueHD sample entry experimental.
-		args = append(args, "-strict", "-2")
+	for _, k := range plan.Kept[1:] {
+		if k.Codec == "truehd" {
+			// FFmpeg 7 marks the MP4 TrueHD sample entry experimental.
+			args = append(args, "-strict", "-2")
+			break
+		}
 	}
 	if duration < containerDuration {
 		args = append(args, "-t", strconv.FormatFloat(duration, 'f', 6, 64))
 	}
-	args = append(args, "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
-		"-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out+"/seg%05d.m4s", "-y", out+"/playlist.m3u8")
+	if len(plan.Kept) > 2 {
+		args = append(args, "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "%v-init.mp4",
+			"-hls_segment_filename", out+"/%v-seg%05d.m4s",
+			"-master_pl_name", "playlist.m3u8",
+			"-var_stream_map", archiveVarStreamMap(plan),
+			"-y", out+"/%v.m3u8")
+	} else {
+		args = append(args, "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", out+"/seg%05d.m4s", "-y", out+"/playlist.m3u8")
+	}
 	// All outputs share the same demux pass, including virtual RAR sources.
 	for _, sub := range plan.Sidecars {
 		args = append(args, "-map", sub.mapping(), "-c:s", "webvtt", "-f", "webvtt", out+"/"+sub.Name)
@@ -226,6 +243,9 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 			return processingAt(diagnostic.site())
 		}
 		return err
+	}
+	if e = labelMasterPlaylist(out, plan); e != nil {
+		return e
 	}
 	if _, e = files(out, duration); e != nil {
 		return e
@@ -279,10 +299,19 @@ func files(dir string, duration float64) ([]string, error) {
 	if e != nil {
 		return nil, e
 	}
-	names := []string{"init.mp4"}
+	text := string(b)
+	if strings.Contains(text, "#EXT-X-STREAM-INF:") {
+		return masterFiles(dir, text, duration)
+	}
+	return mediaPlaylistFiles(text, "init.mp4", "seg%05d.m4s", duration, true)
+}
+
+func mediaPlaylistFiles(text, initName, segFmt string, duration float64, appendRoot bool) ([]string, error) {
+	names := []string{initName}
 	var total float64
 	var count int
-	for _, line := range strings.Split(string(b), "\n") {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "#EXTINF:") {
 			d, e := strconv.ParseFloat(strings.TrimSuffix(line[8:], ","), 64)
 			if e != nil || !(d > 0 && d <= 86400) {
@@ -292,17 +321,62 @@ func files(dir string, duration float64) ([]string, error) {
 			count++
 		}
 		if line != "" && line[0] != '#' {
-			if line != fmt.Sprintf("seg%05d.m4s", len(names)-1) {
+			if line != fmt.Sprintf(segFmt, len(names)-1) {
 				return nil, processingAt("playlist.segment_name")
 			}
 			names = append(names, line)
 		}
 	}
-	if !strings.Contains(string(b), "#EXT-X-MAP:URI=\"init.mp4\"") || !strings.HasSuffix(strings.TrimSpace(string(b)), "#EXT-X-ENDLIST") || count == 0 || count != len(names)-1 {
+	if !strings.Contains(text, fmt.Sprintf(`#EXT-X-MAP:URI="%s"`, initName)) || !strings.HasSuffix(strings.TrimSpace(text), "#EXT-X-ENDLIST") || count == 0 || count != len(names)-1 {
 		return nil, processingAt("playlist.structure")
 	}
-	if math.Abs(total-duration) > 1 {
+	if duration > 0 && math.Abs(total-duration) > 1 {
 		return nil, &failureDetail{cause: processing, Site: "playlist.duration", ExpectedSeconds: duration, PlaylistSeconds: total, Segments: count}
+	}
+	if appendRoot {
+		return append(names, "playlist.m3u8", "package.json"), nil
+	}
+	return names, nil
+}
+
+func masterFiles(dir, masterText string, duration float64) ([]string, error) {
+	var children []string
+	for _, line := range strings.Split(masterText, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#EXT-X-MEDIA:") {
+			if i := strings.Index(line, `URI="`); i >= 0 {
+				rest := line[i+5:]
+				if j := strings.Index(rest, `"`); j > 0 {
+					children = append(children, rest[:j])
+				}
+			}
+		} else if line != "" && line[0] != '#' {
+			children = append(children, line)
+		}
+	}
+	if len(children) < 2 {
+		return nil, processingAt("playlist.structure")
+	}
+	var names []string
+	for _, child := range children {
+		if !strings.HasSuffix(child, ".m3u8") {
+			return nil, processingAt("playlist.segment_name")
+		}
+		stem := strings.TrimSuffix(child, ".m3u8")
+		cb, err := os.ReadFile(dir + "/" + child)
+		if err != nil {
+			return nil, err
+		}
+		checkDur := 0.0
+		if stem == "video" {
+			checkDur = duration
+		}
+		sub, err := mediaPlaylistFiles(string(cb), stem+"-init.mp4", stem+"-seg%05d.m4s", checkDur, false)
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, sub...)
+		names = append(names, child)
 	}
 	return append(names, "playlist.m3u8", "package.json"), nil
 }

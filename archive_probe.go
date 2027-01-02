@@ -181,11 +181,17 @@ func measureArchiveVMAF(ctx context.Context, input []string, src, outDir string)
 	vmafCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
-	initBytes, err := os.ReadFile(filepath.Join(outDir, "init.mp4"))
+	initPath := filepath.Join(outDir, "video-init.mp4")
+	segPattern := filepath.Join(outDir, "video-seg*.m4s")
+	if _, err := os.Stat(initPath); err != nil {
+		initPath = filepath.Join(outDir, "init.mp4")
+		segPattern = filepath.Join(outDir, "seg*.m4s")
+	}
+	initBytes, err := os.ReadFile(initPath)
 	if err != nil || len(initBytes) == 0 {
 		return 0, 0, false
 	}
-	segs, err := filepath.Glob(filepath.Join(outDir, "seg*.m4s"))
+	segs, err := filepath.Glob(segPattern)
 	if err != nil || len(segs) < 3 {
 		return 0, 0, false
 	}

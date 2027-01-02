@@ -51,7 +51,7 @@ func (j job) seal(dir string) error {
 	if e != nil {
 		return e
 	}
-	if len(p.Selection.Kept) != 2 {
+	if len(p.Selection.Kept) < 2 {
 		return processingAt("seal.stream_count")
 	}
 	var sidecars []string

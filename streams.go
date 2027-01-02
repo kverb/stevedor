@@ -46,6 +46,7 @@ type track struct {
 	Reason      string `json:"reason,omitempty"`
 	Language    string `json:"language,omitempty"`
 	Name        string `json:"name,omitempty"`
+	Comment     bool   `json:"comment,omitempty"`
 }
 
 func (t track) mapping() string { return fmt.Sprintf("0:%d", t.Index) }
