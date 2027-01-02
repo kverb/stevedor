@@ -207,15 +207,43 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 		j.progress.segments.Store(int64(math.Ceil(duration / 6)))
 		j.progress.update(packagingStage, 0, 1)
 	}
-	cmd := tool(ctx, "ffmpeg", args...)
-	var diagnostic muxDiagnostic
-	cmd.Stderr = &diagnostic
-	if cmd.Run() != nil {
+	runMux := func(muxArgs []string) error {
+		cmd := tool(ctx, "ffmpeg", muxArgs...)
+		var diagnostic muxDiagnostic
+		cmd.Stderr = &diagnostic
+		if cmd.Run() == nil {
+			return nil
+		}
 		err := diagnostic.failure(plan)
 		if err == processing {
 			return processingAt(diagnostic.site())
 		}
 		return err
+	}
+	if err := runMux(args); err != nil {
+		// Some WEB-DLs (e.g. Peacock ad-splices) carry a duplicate video DTS that
+		// fails strict fMP4 muxing; retry once nudging only non-monotonic video DTS.
+		var fd *failureDetail
+		if errors.As(err, &fd) && fd.Site == "mux.timestamps" {
+			if e = os.RemoveAll(out); e != nil {
+				return e
+			}
+			if e = os.MkdirAll(out, 0700); e != nil {
+				return e
+			}
+			retryArgs := make([]string, 0, len(args)+2)
+			for i, a := range args {
+				retryArgs = append(retryArgs, a)
+				if i > 0 && args[i-1] == "-c:v" && a == "copy" {
+					retryArgs = append(retryArgs, "-bsf:v", `setts=dts=if(eq(N\,0)\,DTS\,if(lte(DTS\,PREV_OUTDTS)\,PREV_OUTDTS+1\,DTS))`)
+				}
+			}
+			if err2 := runMux(retryArgs); err2 != nil {
+				return err2
+			}
+		} else {
+			return err
+		}
 	}
 	var raslSkips int
 	if video.Codec == "hevc" {
