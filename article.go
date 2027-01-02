@@ -145,7 +145,7 @@ func nzbCharsetReader(charset string, input io.Reader) (io.Reader, error) {
 }
 
 func parse(s string) (m manifest, e error) {
-	if len(s) > 8<<20 {
+	if len(s) > 32<<20 {
 		return m, invalid
 	}
 	var doc struct {
@@ -205,7 +205,7 @@ func parse(s string) (m manifest, e error) {
 		}
 		file.Parts = cleanParts
 		if par {
-			if len(m.pars) >= 64 {
+			if len(m.pars) >= 128 {
 				return m, refused("parse.parity_limit", mediaName(file.Subject), nil)
 			}
 			if strings.Contains(strings.ToLower(file.Subject), ".vol") {
@@ -216,7 +216,7 @@ func parse(s string) (m manifest, e error) {
 			}
 		} else if loc := volumePattern.FindStringSubmatchIndex(file.Subject); loc != nil {
 			n := int(number(file.Subject[loc[2]:loc[3]]))
-			if n < 1 || n > 1000 {
+			if n < 1 || n > 2000 {
 				return m, invalid
 			}
 			name := mediaName(file.Subject)
@@ -267,7 +267,7 @@ func parse(s string) (m manifest, e error) {
 			}
 		}
 	}
-	if len(payload) == 0 || len(payload) > 100000 {
+	if len(payload) == 0 || len(payload) > 300000 {
 		return m, invalid
 	}
 	m.digest = fingerprint(payload)

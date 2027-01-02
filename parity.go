@@ -21,9 +21,9 @@ import (
 // R file-backed slices, D copied right-hand sides and one working slice.
 // D <= R. Serialize the solver; GOMEMLIMIT is a soft heap target.
 const (
-	maxParityBytes     = 512 << 20
-	maxRepairSlice     = 64 << 20
-	maxRecoveryPackets = 256
+	maxParityBytes     = 2 << 30
+	maxRepairSlice     = 128 << 20
+	maxRecoveryPackets = 1024
 	maxSourceSlices    = 32768
 )
 

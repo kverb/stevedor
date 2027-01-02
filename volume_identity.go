@@ -18,7 +18,7 @@ var opaqueName = regexp.MustCompile(`(?i)^[a-z0-9_-]{12,}(?:\.rar|\.[0-9]{2,4})?
 var namedPart = regexp.MustCompile(`(?i)^(.+)\.part([0-9]{1,5})\.rar$`)
 
 func (m manifest) canResolve(files []mediaFile, vols map[int][]segment) bool {
-	if m.legacyStem != "" || len(files) < 3 || len(files) > 256 || len(vols) > 1 || (len(vols) == 1 && vols[1] == nil) {
+	if m.legacyStem != "" || len(files) < 3 || len(files) > 1000 || len(vols) > 1 || (len(vols) == 1 && vols[1] == nil) {
 		return false
 	}
 	var biggest, second int64
@@ -69,7 +69,7 @@ func archiveIndex(data []byte) map[volumeID]string {
 		return nil
 	}
 	n := int(binary.LittleEndian.Uint32(main[8:]))
-	if n < 2 || n > 300 || len(main) < 12+n*16 {
+	if n < 2 || n > 1024 || len(main) < 12+n*16 {
 		return nil
 	}
 	wanted := map[[16]byte]bool{}

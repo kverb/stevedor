@@ -435,7 +435,7 @@ func TestParityInvalidMetadata(t *testing.T) {
 		{6, 4, 1, 0, "slice_alignment"},
 		{4, 5, 1, 0, "slice_count"},
 		{4, 4 * 32769, 32769, 0, "slice_count"},
-		{4, 4, 1, 257, "recovery_packets"},
+		{4, 4, 1, maxRecoveryPackets + 1, "recovery_packets"},
 		{4, 0, 1, 0, "file_size"},
 		{4, 256<<30 + 1, 1, 0, "file_size"},
 	} {

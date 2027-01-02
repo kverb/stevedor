@@ -66,7 +66,7 @@ func rar5Index(path string) (int, bool, error) {
 		return 0, true, nil
 	}
 	index, err := binary.ReadUvarint(data)
-	if err != nil || index >= 1000 {
+	if err != nil || index >= 2000 {
 		return 0, false, corrupt
 	}
 	return int(index), true, nil

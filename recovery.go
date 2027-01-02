@@ -178,7 +178,7 @@ func extractNamed(src, dst string, expected int, name string) (string, error) {
 }
 
 func extractMember(src, dst string, expected int, name string) (string, string, error) {
-	r, e := rar.OpenReader(src, rar.MaxDictionarySize(64<<20))
+	r, e := rar.OpenReader(src, rar.MaxDictionarySize(256<<20))
 	if errors.Is(e, rar.ErrArchiveEncrypted) {
 		return "", "", password
 	}
