@@ -213,7 +213,7 @@ func (j job) fetchArticle(local *session, a segment) (part, error) {
 			parity = s.bytes
 		}
 		wire := s.bytes
-		if e != nil {
+		if e != nil && e != missing {
 			s.close()
 		}
 		if gateway != nil {
@@ -226,10 +226,7 @@ func (j job) fetchArticle(local *session, a segment) (part, error) {
 			break
 		}
 
-		if e == nil {
-			break
-		}
-		if e == auth || errors.Is(e, unsupported) {
+		if e == nil || e == missing || e == auth || errors.Is(e, unsupported) {
 			break
 		}
 	}

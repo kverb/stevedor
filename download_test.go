@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"net"
 	"net/http/httptest"
 	"net/textproto"
@@ -338,5 +339,49 @@ func TestCompleteCountWithGap(t *testing.T) {
 	var count int
 	if e = db.QueryRow("SELECT count(*) FROM events WHERE job=1 AND kind IN ('verify','par2_verify')").Scan(&count); e != nil || count != 0 {
 		t.Fatal(count, e)
+	}
+}
+
+func TestNNTPStatusAndMissingNoRetry(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want error
+	}{
+		{"430 no such article\r\n", missing},
+		{"423 bad article number\r\n", missing},
+		{"451 removed by DMCA\r\n", missing},
+		{"502 Too many connections\r\n", transient},
+		{"502 connection limit reached\r\n", transient},
+		{"502 Authentication failed\r\n", auth},
+		{"481 auth required\r\n", auth},
+		{"400 service temporarily unavailable\r\n", transient},
+	} {
+		s := &session{tp: textproto.NewConn(struct {
+			io.Reader
+			io.Writer
+			io.Closer
+		}{strings.NewReader(tc.line), io.Discard, io.NopCloser(nil)})}
+		if got := s.status(222); got != tc.want {
+			t.Errorf("status(%q) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+	fixture(t)
+	var calls int
+	articleServer(t, func(n int) []byte {
+		calls++
+		return nil
+	})
+	accept(t, assign())
+	s := &session{}
+	defer s.close()
+	_, err := (job{id: 1}).fetchArticle(s, segment{Number: 1, ID: "article-1@fixture"})
+	if err != missing {
+		t.Fatalf("expected missing, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 NNTP BODY call on 430 (no retry), got %d", calls)
+	}
+	if s.conn == nil {
+		t.Fatalf("expected NNTP connection to remain open after 430")
 	}
 }

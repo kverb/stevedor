@@ -395,20 +395,37 @@ func (s *session) close() {
 		s.conn = nil
 	}
 }
+func isConnectionLimitReply(msg string) bool {
+	m := strings.ToLower(msg)
+	for _, needle := range []string{
+		"connection", "limit", "too many", "max", "concurrent",
+		"simultaneous", "throttl", "busy", "overload", "temporary",
+	} {
+		if strings.Contains(m, needle) {
+			return true
+		}
+	}
+	return false
+}
 func (s *session) status(want int) error {
-	code, _, e := s.tp.ReadCodeLine(0)
+	code, msg, e := s.tp.ReadCodeLine(0)
 	if e != nil {
 		return transient
 	}
 	switch code {
 	case want:
 		return nil
-	case 430, 423:
+	case 430, 423, 451:
 		return missing
-	case 481, 480, 502:
+	case 480, 481:
 		return auth
-	case 400:
-		return errors.New("throttled")
+	case 502:
+		if isConnectionLimitReply(msg) {
+			return transient
+		}
+		return auth
+	case 400, 503:
+		return transient
 	}
 	return transient
 }
