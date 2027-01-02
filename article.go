@@ -400,7 +400,7 @@ func decode(raw []byte, num int) (p part, err error) {
 		}
 	}
 	if !foundBegin {
-		return p, corrupt
+		return decodeUU(raw)
 	}
 	beginLine := scan.Text()
 	var inlinePart string
@@ -496,6 +496,74 @@ func decode(raw []byte, num int) (p part, err error) {
 	return p, corrupt
 }
 
+func decodeUU(raw []byte) (part, error) {
+	var p part
+	p.whole = -1
+	scan := bufio.NewScanner(bytes.NewReader(raw))
+	scan.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	started := false
+	for pre := 0; pre < 64 && scan.Scan(); pre++ {
+		line := scan.Text()
+		if strings.HasPrefix(line, "begin ") {
+			parts := strings.SplitN(line, " ", 3)
+			if len(parts) == 3 && len(parts[1]) >= 3 && strings.TrimSpace(parts[2]) != "" {
+				started = true
+				break
+			}
+		}
+	}
+	if !started {
+		return p, corrupt
+	}
+	var out []byte
+	ended := false
+	for scan.Scan() {
+		line := scan.Bytes()
+		if bytes.Equal(line, []byte("end")) {
+			ended = true
+			break
+		}
+		if len(line) == 0 || line[0] == '`' || line[0] == ' ' {
+			continue
+		}
+		n := int((line[0] - 32) & 0x3f)
+		if n == 0 {
+			continue
+		}
+		if n > 63 || len(out)+n > 4<<20 {
+			return p, corrupt
+		}
+		pos := 1
+		for rem := n; rem > 0; {
+			if pos+3 >= len(line) {
+				return p, corrupt
+			}
+			c0 := (line[pos] - 32) & 0x3f
+			c1 := (line[pos+1] - 32) & 0x3f
+			c2 := (line[pos+2] - 32) & 0x3f
+			c3 := (line[pos+3] - 32) & 0x3f
+			pos += 4
+			out = append(out, (c0<<2)|(c1>>4))
+			rem--
+			if rem > 0 {
+				out = append(out, (c1<<4)|(c2>>2))
+				rem--
+			}
+			if rem > 0 {
+				out = append(out, (c2<<6)|c3)
+				rem--
+			}
+		}
+	}
+	if !ended || len(out) == 0 || scan.Err() != nil {
+		return p, corrupt
+	}
+	p.start = 0
+	p.total = int64(len(out))
+	p.data = out
+	return p, nil
+}
+
 var transient = errors.New("gateway_unavailable")
 var missing = errors.New("missing_uncertain")
 var auth = errors.New("authentication_failed")
@@ -512,9 +580,14 @@ type counted struct {
 }
 
 func (c counted) Read(b []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	n, e := c.Conn.Read(b)
 	c.s.bytes += int64(n)
 	return n, e
+}
+func (c counted) Write(b []byte) (int, error) {
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	return c.Conn.Write(b)
 }
 func (s *session) close() {
 	if s.conn != nil {
@@ -583,7 +656,7 @@ func (s *session) body(a segment) (part, error) {
 			return zero, e
 		}
 	}
-	s.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = s.conn.SetDeadline(time.Time{})
 	if s.tp.PrintfLine("BODY <%s>", a.ID) != nil {
 		return zero, transient
 	}

@@ -485,3 +485,15 @@ func TestSplitFormatsZeroIndexedAndFourDigit(t *testing.T) {
 		t.Fatalf("7z.0001 split failed: seven=%q vols=%d err=%v", m2.seven, len(m2.volumes), err)
 	}
 }
+
+func TestDecodeUU(t *testing.T) {
+	// Standard UU-encoded "Cat" -> "#0V%T" (length 3 = '#' = 35 = 3+32)
+	raw := "begin 644 test.bin\n#0V%T\n`\nend\n"
+	p, err := decode([]byte(raw), 1)
+	if err != nil {
+		t.Fatalf("decodeUU failed: %v", err)
+	}
+	if string(p.data) != "Cat" || p.total != 3 || p.start != 0 {
+		t.Fatalf("unexpected UU output: data=%q total=%d start=%d", p.data, p.total, p.start)
+	}
+}

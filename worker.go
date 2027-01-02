@@ -191,6 +191,7 @@ func disk(need int64) error {
 func (j job) fetchArticle(local *session, a segment) (part, error) {
 	var p part
 	var e error
+	idleReused := false
 	for k := 0; k < 3; k++ {
 		if k > 0 {
 			time.Sleep((200<<k)*time.Millisecond + time.Duration(rand.IntN(100))*time.Millisecond)
@@ -209,6 +210,7 @@ func (j job) fetchArticle(local *session, a segment) (part, error) {
 				break
 			}
 		}
+		reused := s.conn != nil
 		s.bytes = 0
 		p, e = s.body(a)
 		var parity int64
@@ -221,6 +223,13 @@ func (j job) fetchArticle(local *session, a segment) (part, error) {
 		}
 		if gateway != nil {
 			gateway.free <- s
+		}
+		// A server-closed idle pooled socket produces 0 wire bytes before failing.
+		// Reconnect immediately without burning a retry or backoff slot.
+		if reused && !idleReused && e == transient && wire == 0 {
+			idleReused = true
+			k--
+			continue
 		}
 		if _, err := db.Exec(`INSERT INTO counters VALUES(?,?,?,?,?,?) ON CONFLICT(job) DO UPDATE SET
  wire=wire+excluded.wire,retries=retries+excluded.retries,missing=missing+excluded.missing,
