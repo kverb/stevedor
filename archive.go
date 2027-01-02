@@ -56,6 +56,7 @@ func archiveVideo(ctx context.Context, input []string, src string, duration floa
 	v := &plan.Kept[0]
 	var colorArgs []string
 	var isHDR bool
+	var height int
 	for _, s := range streams {
 		if s.Index == plan.Kept[1].Index && s.alternateAudio() {
 			return nil, archiveProfile{}, errors.New("archive_alternate_audio")
@@ -63,6 +64,7 @@ func archiveVideo(ctx context.Context, input []string, src string, duration floa
 		if s.Index != v.Index {
 			continue
 		}
+		height = s.Height
 		if s.Interlaced != "progressive" && s.Interlaced != "" {
 			return nil, archiveProfile{}, errors.New("archive_unsupported_video")
 		}
@@ -88,10 +90,9 @@ func archiveVideo(ctx context.Context, input []string, src string, duration floa
 			return nil, archiveProfile{}, errors.New("archive_unsupported_video")
 		}
 	}
-	prof := probeArchiveProfile(ctx, input, src, duration, isAnimation, isHDR)
+	prof := probeArchiveProfile(ctx, input, src, duration, isAnimation, isHDR, height)
 	v.SourceCodec, v.Codec = v.Codec, "av1"
-	svtParams := fmt.Sprintf("lp=%d:enable-qm=1:qm-min=0:film-grain=%d:film-grain-denoise=%d",
-		min(runtime.NumCPU(), 8), prof.FilmGrain, prof.GrainDenoise)
+	svtParams := fmt.Sprintf("lp=%d:tune=0:enable-variance-boost=1:enable-qm=1:qm-min=0", min(runtime.NumCPU(), 6))
 	args := []string{
 		"-c:v", "libsvtav1",
 		"-preset", fmt.Sprint(prof.Preset),

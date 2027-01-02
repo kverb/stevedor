@@ -32,44 +32,52 @@ var (
 	vmafPattern = regexp.MustCompile(`VMAF score:\s*([0-9]+(?:\.[0-9]+)?)`)
 )
 
-// chooseArchiveProfile maps measured pixel grain, dark-scene ratio, and
-// animation hint into one of 5 named SVT-AV1 profiles at preset 4 (~0.15-0.2x
-// realtime on 12 cores).
-func chooseArchiveProfile(isAnimation, isHDR bool, grainScore, darkRatio float64, sampled int) archiveProfile {
+// chooseArchiveProfile maps measured pixel grain, dark-scene ratio, resolution,
+// and animation hint into a named SVT-AV1 profile at preset 4 using tune=0 (VQ)
+// + variance boost (film-grain-denoise=0, no destructive pre-denoising).
+func chooseArchiveProfile(isAnimation, isHDR bool, height int, grainScore, darkRatio float64, sampled int) archiveProfile {
 	p := archiveProfile{
-		Preset:      4,
-		GrainScore:  math.Round(grainScore*1000) / 1000,
-		DarkRatio:   math.Round(darkRatio*1000) / 1000,
-		IsAnimation: isAnimation,
-		IsHDR:       isHDR,
-		Sampled:     sampled,
+		Preset:       4,
+		FilmGrain:    0,
+		GrainDenoise: 0,
+		GrainScore:   math.Round(grainScore*1000) / 1000,
+		DarkRatio:    math.Round(darkRatio*1000) / 1000,
+		IsAnimation:  isAnimation,
+		IsHDR:        isHDR,
+		Sampled:      sampled,
 	}
+	is4K := height > 1080
 	switch {
 	case isAnimation && grainScore < 0.45:
 		p.Name = "animation"
-		p.CRF = 28
-		p.FilmGrain = 0
-		p.GrainDenoise = 0
+		p.CRF = 24
+		if is4K {
+			p.CRF = 26
+		}
 	case grainScore >= 1.20:
 		p.Name = "film-grain-heavy"
-		p.CRF = 27
-		p.FilmGrain = 14
-		p.GrainDenoise = 1
+		p.CRF = 20
+		if is4K {
+			p.CRF = 22
+		}
 	case grainScore >= 0.45:
 		p.Name = "film-grain"
-		p.CRF = 26
-		p.FilmGrain = 10
-		p.GrainDenoise = 1
+		p.CRF = 20
+		if is4K {
+			p.CRF = 22
+		}
 	case darkRatio >= 0.40:
 		p.Name = "digital-dark"
-		p.CRF = 24
-		p.FilmGrain = 4
-		p.GrainDenoise = 0
+		p.CRF = 20
+		if is4K {
+			p.CRF = 22
+		}
 	default:
 		p.Name = "digital-clean"
-		p.CRF = 26
-		p.FilmGrain = 0
-		p.GrainDenoise = 0
+		p.CRF = 22
+		if is4K {
+			p.CRF = 24
+		}
 	}
 	return p
 }
@@ -78,7 +86,7 @@ func chooseArchiveProfile(isAnimation, isHDR bool, grainScore, darkRatio float64
 // 70%, 85% of duration), cropping a central 1280x720 1:1 native-pixel region
 // to measure luma darkness and hqdn3d high-frequency film grain energy.
 // Falls back cleanly to a safe default profile if probing fails.
-func probeArchiveProfile(ctx context.Context, input []string, src string, duration float64, isAnimation, isHDR bool) archiveProfile {
+func probeArchiveProfile(ctx context.Context, input []string, src string, duration float64, isAnimation, isHDR bool, height int) archiveProfile {
 	probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
@@ -132,12 +140,12 @@ func probeArchiveProfile(ctx context.Context, input []string, src string, durati
 	}
 
 	if lumaCount == 0 || grainCount == 0 {
-		return chooseArchiveProfile(isAnimation, isHDR, 0, 0, 0)
+		return chooseArchiveProfile(isAnimation, isHDR, height, 0, 0, 0)
 	}
 	_ = lumaTotal
 	grainScore := grainTotal / float64(grainCount)
 	darkRatio := float64(darkFrames) / float64(lumaCount)
-	return chooseArchiveProfile(isAnimation, isHDR, grainScore, darkRatio, min(lumaCount, grainCount))
+	return chooseArchiveProfile(isAnimation, isHDR, height, grainScore, darkRatio, min(lumaCount, grainCount))
 }
 
 func firstVideoFramePTS(ctx context.Context, args ...string) (float64, bool) {

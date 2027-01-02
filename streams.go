@@ -20,6 +20,7 @@ type sourceStream struct {
 	Index       int    `json:"index"`
 	Type        string `json:"codec_type"`
 	Codec       string `json:"codec_name"`
+	Height      int    `json:"height"`
 	Channels    int    `json:"channels"`
 	Disposition struct {
 		Default        int `json:"default"`
