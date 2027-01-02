@@ -438,37 +438,80 @@ func (j job) uploadPackage(ctx context.Context, c *s3Client, dir string, files [
 		j.progress.update(uploading, uploaded.Add(o.Bytes), total)
 		return nil
 	}
-	// seal writes the playlist and package metadata last. Keep both behind
-	// a barrier so a partial upload never advertises missing segments.
-	split := len(files)
+	// A failed object cancels its peers and drains the pool before returning.
+	parallel := func(batch []object, verified func(int)) error {
+		var wg sync.WaitGroup
+		var next atomic.Int64
+		for range min(workers, len(batch)) {
+			wg.Go(func() {
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= len(batch) {
+						return
+					}
+					if err := send(batch[i]); err != nil {
+						cancel(err)
+						return
+					}
+					if verified != nil {
+						verified(i)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		return context.Cause(ctx)
+	}
+	// seal puts sidecars before init, followed by numbered segments and
+	// finally the playlist and package metadata. Local sinks stay manifest-last.
+	init, split := -1, len(files)
 	for i, o := range files {
+		if o.Name == "init.mp4" {
+			init = i
+		}
 		if o.Name == "playlist.m3u8" || o.Name == "package.json" {
 			split = i
 			break
 		}
 	}
-	var wg sync.WaitGroup
-	var next atomic.Int64
-	for range min(workers, split) {
-		wg.Go(func() {
-			for {
-				i := int(next.Add(1) - 1)
-				if i >= split {
-					return
-				}
-				if err := send(files[i]); err != nil {
-					cancel(err)
-					return
-				}
-			}
-		})
+	const start = 10
+	totalSegments := split - init - 1
+	early := j.remote && j.progress != nil && c != nil && init >= 0 && totalSegments > start && split+2 == len(files)
+	end := split
+	if early {
+		end = init + 1 + start
+		j.progress.preview.Store(nil)
 	}
-	wg.Wait()
-	if err := context.Cause(ctx); err != nil {
+	if err := parallel(files[:end], nil); err != nil {
 		return err
 	}
 	for _, o := range files[split:] {
 		if err := send(o); err != nil {
+			return err
+		}
+	}
+	if early {
+		// The complete playlist stays private. Rutter truncates it at this
+		// watermark until the normal, fenced final commit publishes the package.
+		publish := func(n int) { j.progress.preview.Store(&preview{Prefix: j.prefix, Ready: n, Total: totalSegments}) }
+		publish(start)
+		var mu sync.Mutex
+		ready := make([]bool, split-end)
+		cursor := 0
+		err := parallel(files[end:split], func(i int) {
+			mu.Lock()
+			defer mu.Unlock()
+			ready[i] = true
+			if i != cursor {
+				return
+			}
+			for cursor < len(ready) && ready[cursor] {
+				cursor++
+			}
+			publish(start + cursor)
+		})
+		if err != nil {
+			j.progress.preview.Store(nil)
 			return err
 		}
 	}

@@ -29,6 +29,7 @@ type queueControl struct {
 }
 
 type queueStatus struct {
+	Preview *preview `json:"preview,omitempty"`
 	attemptKey
 	Local   int    `json:"local"`
 	State   string `json:"state"`
@@ -46,7 +47,7 @@ func storeControl(tx *sql.Tx, origin string, c queueControl) error {
 }
 
 func (r *rutterClient) queueSync() error {
-	rows, err := db.Query(`SELECT a.attempt,a.generation,j.id,j.state,coalesce(q.version,0)
+	rows, err := db.Query(`SELECT a.attempt,a.generation,j.id,j.state,coalesce(q.version,0),j.attempt
  FROM rutter_attempts a JOIN jobs j ON j.id=a.job LEFT JOIN queue_control q ON q.remote_id=a.id
  WHERE a.origin=? AND a.phase='active'`, r.origin)
 	if err != nil {
@@ -56,8 +57,14 @@ func (r *rutterClient) queueSync() error {
 	list := []queueStatus{}
 	for rows.Next() {
 		var s queueStatus
-		if err = rows.Scan(&s.Attempt, &s.Generation, &s.Local, &s.State, &s.Version); err != nil {
+		var token string
+		if err = rows.Scan(&s.Attempt, &s.Generation, &s.Local, &s.State, &s.Version, &token); err != nil {
 			return err
+		}
+		if s.State == "upload" || s.State == "committing" {
+			if v, ok := liveProgress.Load(token); ok {
+				s.Preview = v.(*attemptProgress).preview.Load()
+			}
 		}
 		list = append(list, s)
 	}

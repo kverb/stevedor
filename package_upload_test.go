@@ -121,3 +121,77 @@ func TestPackageUploads(t *testing.T) {
 		})
 	}
 }
+
+func TestEarlyPlaybackWatermark(t *testing.T) {
+	fixture(t)
+	accept(t, assign())
+	j := job{id: 1, prefix: "native/t/1/", remote: true, progress: &attemptProgress{}}
+	var files []object
+	names := []string{"init.mp4"}
+	for i := range 12 {
+		names = append(names, fmt.Sprintf("seg%05d.m4s", i))
+	}
+	names = append(names, "playlist.m3u8", "package.json")
+	for _, name := range names {
+		data := []byte(name)
+		mustRemote(t, os.WriteFile(name, data, 0600))
+		files = append(files, object{name, sha256Hex(data), int64(len(data))})
+	}
+	for _, fail := range []bool{false, true} {
+		j.progress.preview.Store(nil)
+		gap := make(chan struct{})
+		release := make(chan struct{})
+		var verified atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			name := filepath.Base(r.URL.Path)
+			if r.Method == "PUT" {
+				io.Copy(io.Discard, r.Body)
+				if name == "seg00010.m4s" {
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return
+					}
+					if fail {
+						w.WriteHeader(403)
+					}
+				}
+				return
+			}
+			if name == "package.json" || name == "playlist.m3u8" {
+				if verified.Load() != 11 || j.progress.preview.Load() != nil {
+					t.Error("preview before opening batch was verified")
+				}
+			} else {
+				verified.Add(1)
+			}
+			if name == "seg00011.m4s" {
+				close(gap)
+			}
+			w.Header().Set("Content-Length", fmt.Sprint(len(name)))
+			w.Header().Set("x-amz-meta-sha256", sha256Hex([]byte(name)))
+		}))
+		done := make(chan error, 1)
+		go func() { done <- j.uploadPackage(t.Context(), testS3Client(srv), ".", files, 4, false) }()
+		select {
+		case <-gap:
+			p := j.progress.preview.Load()
+			if p == nil || p.Ready != 10 || p.Total != 12 || p.Prefix != j.prefix {
+				t.Errorf("unsafe range: %+v", p)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("never reached gap")
+		}
+		close(release)
+		err := <-done
+		srv.Close()
+		p := j.progress.preview.Load()
+		if fail {
+			if !errors.Is(err, upload) || p != nil {
+				t.Fatal("failed upload left a preview")
+			}
+		} else if err != nil || p == nil || p.Ready != 12 {
+			t.Fatalf("lost final range: %+v %v", p, err)
+		}
+	}
+}

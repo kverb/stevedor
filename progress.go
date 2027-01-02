@@ -21,7 +21,16 @@ const (
 	uploading
 )
 
+// A nil preview means the sealed playlist is not yet safe to expose.
+// Only a contiguous verified range can be advertised to players.
+type preview struct {
+	Prefix string `json:"prefix"`
+	Ready  int    `json:"ready"`
+	Total  int    `json:"total"`
+}
+
 type attemptProgress struct {
+	preview atomic.Pointer[preview]
 	// Store percent + 1 so zero means unknown.
 	values       [len(agentStages)]atomic.Int32
 	segments     atomic.Int64

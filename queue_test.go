@@ -142,3 +142,33 @@ func TestSlotGatedClaimingAndWorkerID(t *testing.T) {
 		t.Fatalf("expected worker id stevedor-test-node, got %q", reportedWorker)
 	}
 }
+
+func TestQueuePreviewHeartbeat(t *testing.T) {
+	fixture(t)
+	var snapshot struct{ Jobs []queueStatus }
+	r := remoteFixture(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if err := json.NewDecoder(req.Body).Decode(&snapshot); err != nil {
+			t.Error(err)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"controls": []queueControl{}})
+	}))
+	accept(t, assign())
+	_, err := db.Exec("INSERT INTO rutter_attempts(origin,attempt,generation,request_id,job,phase) VALUES(?, 'opaque',1,1,1,'active')", r.origin)
+	mustRemote(t, err)
+	j, err := pick(nil, r.origin)
+	mustRemote(t, err)
+	defer liveProgress.Delete(j.attempt)
+	mustRemote(t, j.stage("upload"))
+	want := preview{Prefix: "native/rutter-test/1/", Ready: 10, Total: 12}
+	j.progress.preview.Store(&want)
+	mustRemote(t, r.queueSync())
+	if len(snapshot.Jobs) != 1 || snapshot.Jobs[0].Attempt != "opaque" || snapshot.Jobs[0].Preview == nil || *snapshot.Jobs[0].Preview != want {
+		t.Fatal("preview missing from remote attempt")
+	}
+	mustRemote(t, j.stage("failed"))
+	snapshot.Jobs = nil
+	mustRemote(t, r.queueSync())
+	if len(snapshot.Jobs) != 1 || snapshot.Jobs[0].Preview != nil {
+		t.Fatal("published after failure")
+	}
+}
