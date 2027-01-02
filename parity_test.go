@@ -318,6 +318,77 @@ func TestParitySkipsUnrelatedSamplePar2Set(t *testing.T) {
 	}
 }
 
+func TestParityFetchesSkippedSampleSidecarOnDemand(t *testing.T) {
+	fixture(t)
+	dir := t.TempDir()
+	p1 := []byte("volume one payload bytes 1234567890")
+	p2 := []byte("volume two payload bytes abcdefghij")
+	sample := []byte("sample video bytes 0123456789abcdef0123456789abcdef")
+	if e := os.MkdirAll(dir+"/Sample", 0700); e != nil {
+		t.Fatal(e)
+	}
+	for rel, b := range map[string][]byte{
+		"show.part01.rar":   p1,
+		"show.part02.rar":   p2,
+		"Sample/sample.mkv": sample,
+	} {
+		if e := os.WriteFile(dir+"/"+rel, b, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// Only 1 recovery block — NOT enough if sample.mkv (4 slices) were missing!
+	s, e := par2.Create([]string{dir + "/show.part01.rar", dir + "/show.part02.rar", dir + "/Sample/sample.mkv"}, 16, 0, 1, "test")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var parBuf bytes.Buffer
+	if e = s.WriteVolume(&parBuf, []uint32{0}); e != nil {
+		t.Fatal(e)
+	}
+	parPath := dir + "/0.par2"
+	if e = os.WriteFile(parPath, parBuf.Bytes(), 0600); e != nil {
+		t.Fatal(e)
+	}
+	work := t.TempDir()
+	if e = os.WriteFile(work+"/source.part001.rar", p1, 0600); e != nil {
+		t.Fatal(e)
+	}
+	damaged := append([]byte(nil), p2...)
+	damaged[0] ^= 0xff
+	if e = os.WriteFile(work+"/source.part002.rar", damaged, 0600); e != nil {
+		t.Fatal(e)
+	}
+	fetched := false
+	ps := paritySet{
+		volumes: 2,
+		extras:  []mediaFile{{Name: "sample.mkv"}},
+		fetchExtra: func(k int, path string) {
+			if k == 0 {
+				fetched = true
+				_ = os.WriteFile(path, sample, 0600)
+			}
+		},
+	}
+	defer ps.close()
+	if e = ps.load(parPath); e != nil {
+		t.Fatalf("load failed on PAR2 with Sample/sample.mkv: %v", e)
+	}
+	needed, e := ps.inspect(work)
+	if e != nil {
+		t.Fatalf("inspect failed: %v", e)
+	}
+	if !fetched || needed != 1 {
+		t.Fatalf("expected on-demand sidecar fetch and needed=1, got fetched=%v needed=%d", fetched, needed)
+	}
+	if e = ps.restore(work); e != nil {
+		t.Fatalf("restore failed: %v", e)
+	}
+	got, e := os.ReadFile(work + "/source.part002.rar")
+	if e != nil || !bytes.Equal(got, p2) {
+		t.Fatalf("repaired volume mismatch: %v", e)
+	}
+}
+
 func TestMaxRepairSlice(t *testing.T) {
 	fixture(t)
 	good := []byte("one slice padded to the maximum repair size")

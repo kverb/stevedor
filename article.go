@@ -247,7 +247,6 @@ func parse(s string) (m manifest, e error) {
 			if !metadataFile(name) && !smallExtra {
 				return m, refused("parse.archive_extra", f.Name, nil)
 			}
-			f.parts = nil
 			m.ignored = append(m.ignored, f)
 		}
 		for i := 1; i <= len(vols); i++ {

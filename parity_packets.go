@@ -28,10 +28,11 @@ type paritySet struct {
 	volumes     int
 	sawMetadata bool
 	holes       []*downloadFailure
+	fetchExtra  func(k int, path string)
 }
 
-// Some posts protect the video or RAR volumes along with their NFO, SRR, SFV
-// or artwork together. Allow only sidecars actually listed in this NZB.
+// Some posts protect the video or RAR volumes along with their NFO, SRR, SFV,
+// sample or subs together. Allow only sidecars actually listed in this NZB.
 // Never use posted paths.
 func (p *paritySet) maxFiles() int {
 	if p.volumes == 0 && p.source != "" {
@@ -41,12 +42,18 @@ func (p *paritySet) maxFiles() int {
 }
 
 func (p *paritySet) matchExtra(posted string, size uint64) string {
-	if !metadataFile(posted) || size > 16<<20 {
+	if size > 512<<20 {
 		return ""
 	}
+	base := posted
+	if i := strings.LastIndexAny(base, "/\\"); i >= 0 {
+		base = base[i+1:]
+	}
 	for k, f := range p.extras {
-		if strings.EqualFold(posted, f.Name) {
-			return fmt.Sprintf("ignored-%d", k)
+		if strings.EqualFold(posted, f.Name) || strings.EqualFold(base, f.Name) {
+			if metadataFile(base) || size <= 512<<20 {
+				return fmt.Sprintf("ignored-%d", k)
+			}
 		}
 	}
 	return ""
@@ -197,11 +204,12 @@ func (p *paritySet) load(path string) error {
 				p.joined = true
 			} else {
 				stem, n := rawVolume(posted)
-				if p.detail.Files != p.volumes || !strings.EqualFold(stem, p.rawStem) || n < 1 || n > p.volumes {
-					return failNew("file_name")
+				if strings.EqualFold(stem, p.rawStem) && n >= 1 && n <= p.volumes {
+					name = rawPath("source", n)
+				} else {
+					name = p.matchExtra(posted, binary.LittleEndian.Uint64(desc[48:]))
 				}
-				name = rawPath("source", n)
-				if names[name] {
+				if name == "" || names[name] {
 					return failNew("file_name")
 				}
 			}

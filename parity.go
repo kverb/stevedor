@@ -76,7 +76,24 @@ func (j job) recover(m manifest) error {
 			return e
 		}
 	}
-	p := paritySet{rawStem: m.rawStem, source: m.sourceName, extras: m.ignored, seven: m.seven, legacyStem: m.legacyStem, volumes: len(m.volumes), holes: holes}
+	p := paritySet{
+		rawStem: m.rawStem, source: m.sourceName, extras: m.ignored,
+		seven: m.seven, legacyStem: m.legacyStem, volumes: len(m.volumes), holes: holes,
+		fetchExtra: func(k int, path string) {
+			if k < 0 || k >= len(m.ignored) || len(m.ignored[k].parts) == 0 {
+				return
+			}
+			f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+			if err != nil {
+				return
+			}
+			defer f.Close()
+			ej := j
+			ej.slot = 2048 + k
+			ej.parityRemaining = nil
+			_ = ej.download(manifest{segments: m.ignored[k].parts}, f)
+		},
+	}
 	e := p.verifyAndRecover(j.dir, m, func(i int, remaining *int64) (string, int64, error) {
 		j.slot = 1024 + i
 		j.parityRemaining = remaining
@@ -261,6 +278,23 @@ func (p *paritySet) inspect(dir string) (int, error) {
 	ok, e := p.matchesAll(dir)
 	if e != nil || ok {
 		return 0, e
+	}
+	// Download any PAR2-protected sidecars on demand before VerifyWith so
+	// missing skipped sidecars don't burn recovery blocks needed by the media.
+	if p.fetchExtra != nil {
+		for _, d := range s.Files {
+			if !strings.HasPrefix(d.Name, "ignored-") {
+				continue
+			}
+			path := dir + "/" + d.Name
+			if _, err := os.Stat(path); err == nil {
+				continue
+			}
+			var k int
+			if _, err := fmt.Sscanf(d.Name, "ignored-%d", &k); err == nil {
+				p.fetchExtra(k, path)
+			}
+		}
 	}
 	if s.SliceSize > maxRepairSlice {
 		return 0, p.reject("repair_slice_size")
