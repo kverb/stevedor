@@ -41,6 +41,7 @@ type manifest struct {
 	ignored        []mediaFile
 	contentBytes   int64
 	parityIndexes  int
+	parBlocks      []int
 	segments       []segment
 	volumes, pars  [][]segment
 	digest, parity string
@@ -65,6 +66,16 @@ func fingerprint(ids []string) string {
 		}
 	}
 	return fmt.Sprintf("v1-%x", h.Sum(nil))
+}
+
+var parVolBlocks = regexp.MustCompile(`(?i)\.vol\d+\+(\d+)\.par2`)
+
+func parseParBlocks(subject string) int {
+	m := parVolBlocks.FindStringSubmatch(subject)
+	if m == nil {
+		return 0
+	}
+	return int(number(m[1]))
 }
 
 var volumePattern = regexp.MustCompile(`(?i)\.part([0-9]{1,5})\.rar\b`)
@@ -208,11 +219,14 @@ func parse(s string) (m manifest, e error) {
 			if len(m.pars) >= 128 {
 				return m, refused("parse.parity_limit", mediaName(file.Subject), nil)
 			}
+			blocks := parseParBlocks(file.Subject)
 			if strings.Contains(strings.ToLower(file.Subject), ".vol") {
 				m.pars = append(m.pars, file.Parts)
+				m.parBlocks = append(m.parBlocks, blocks)
 			} else {
 				m.parityIndexes++
 				m.pars = append([][]segment{file.Parts}, m.pars...)
+				m.parBlocks = append([]int{blocks}, m.parBlocks...)
 			}
 		} else if loc := volumePattern.FindStringSubmatchIndex(file.Subject); loc != nil {
 			n := int(number(file.Subject[loc[2]:loc[3]]))

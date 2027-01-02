@@ -503,3 +503,72 @@ func repair(dir string, s *par2.Set) error {
 	}
 	return p.restore(dir)
 }
+
+func TestParityVolSelectionAndPartialSalvage(t *testing.T) {
+	// 1. Smart .volXX+YY selection picks +4 directly when 3 blocks are needed
+	// instead of downloading +1 and +2 first.
+	m := manifest{
+		parityIndexes: 1,
+		parBlocks:     []int{0, 1, 2, 4, 8},
+		pars:          make([][]segment, 5),
+	}
+	rem := []int{1, 2, 3, 4}
+	if pos := pickNextParity(rem, m, 3); rem[pos] != 3 {
+		t.Fatalf("expected slot 3 (+4 blocks) for need=3, got slot %d", rem[pos])
+	}
+	if pos := pickNextParity(rem, m, 10); rem[pos] != 4 {
+		t.Fatalf("expected largest slot 4 (+8 blocks) for need=10, got slot %d", rem[pos])
+	}
+
+	// 2. Salvage intact recovery packet from a partially downloaded .vol file (err=missing)
+	fixture(t)
+	dir := t.TempDir()
+	good := bytes.Repeat([]byte("0123456789abcdef"), 256) // 4 KiB
+	if e := os.WriteFile(dir+"/source", good, 0600); e != nil {
+		t.Fatal(e)
+	}
+	s, e := par2.Create([]string{dir + "/source"}, 256, 0, 2, "test")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var idxBuf, volBuf bytes.Buffer
+	if e = s.WriteVolume(&idxBuf, nil); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.WriteVolume(&volBuf, []uint32{0, 1}); e != nil {
+		t.Fatal(e)
+	}
+	// Truncate the tail of volBuf to simulate a missing last article while packet 0 is intact
+	partialVol := append([]byte(nil), volBuf.Bytes()[:len(volBuf.Bytes())-10]...)
+	work := t.TempDir()
+	damaged := append([]byte(nil), good...)
+	damaged[0] ^= 0xff
+	if e = os.WriteFile(work+"/source", damaged, 0600); e != nil {
+		t.Fatal(e)
+	}
+	m2 := manifest{
+		parityIndexes: 1,
+		parBlocks:     []int{0, 2},
+		pars: [][]segment{
+			{{Number: 1, Bytes: idxBuf.Len()}},
+			{{Number: 1, Bytes: len(partialVol)}},
+		},
+	}
+	ps := &paritySet{}
+	err := ps.verifyAndRecover(work, m2, func(slot int, _ *int64) (string, int64, error) {
+		p := fmt.Sprintf("%s/%d.par2", work, slot)
+		if slot == 0 {
+			_ = os.WriteFile(p, idxBuf.Bytes(), 0600)
+			return p, int64(idxBuf.Len()), nil
+		}
+		_ = os.WriteFile(p, partialVol, 0600)
+		return p, int64(len(partialVol)), missing
+	})
+	if err != nil {
+		t.Fatalf("expected partial .vol salvage to repair 1 damaged slice, got: %v", err)
+	}
+	got, e := os.ReadFile(work + "/source")
+	if e != nil || !bytes.Equal(got, good) {
+		t.Fatalf("salvaged repair mismatch: %v", e)
+	}
+}

@@ -27,6 +27,7 @@ type paritySet struct {
 	mappings    [][]byte
 	volumes     int
 	sawMetadata bool
+	useScan     bool
 	holes       []*downloadFailure
 	fetchExtra  func(k int, path string)
 }

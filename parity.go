@@ -146,13 +146,49 @@ func verifyAndRecover(dir string, m manifest, fetch fetchParity) error {
 	return new(paritySet).verifyAndRecover(dir, m, fetch)
 }
 
+func pickNextParity(remaining []int, m manifest, need int) int {
+	if need <= 0 || len(m.parBlocks) != len(m.pars) {
+		return 0
+	}
+	// Prefer the smallest .vol file with blocks >= need (single-shot cover);
+	// otherwise pick the largest .vol file to minimize wasted overhead.
+	bestCover, bestCoverBlocks := -1, 0
+	bestBig, bestBigBlocks := -1, 0
+	for pos, slot := range remaining {
+		b := m.parBlocks[slot]
+		if b <= 0 {
+			continue
+		}
+		if b >= need && (bestCover == -1 || b < bestCoverBlocks) {
+			bestCover, bestCoverBlocks = pos, b
+		}
+		if b > bestBigBlocks {
+			bestBig, bestBigBlocks = pos, b
+		}
+	}
+	if bestCover >= 0 {
+		return bestCover
+	}
+	if bestBig >= 0 {
+		return bestBig
+	}
+	return 0
+}
+
 func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) error {
 	defer p.close()
 	d := &p.detail
 	var needed int
 	var lastMismatch error
-	for _, i := range m.parityOrder() {
+	queue := m.parityOrder()
+	for len(queue) > 0 {
 		metadata := p.set == nil
+		pickPos := 0
+		if !metadata {
+			pickPos = pickNextParity(queue, m, needed-len(p.set.Recovery))
+		}
+		i := queue[pickPos]
+		queue = append(queue[:pickPos], queue[pickPos+1:]...)
 		var remaining *int64
 		if !metadata {
 			left := d.Budget - d.Fetched
@@ -178,16 +214,20 @@ func (p *paritySet) verifyAndRecover(dir string, m manifest, fetch fetchParity) 
 		if errors.Is(e, unsupported) {
 			return p.reject("article_name")
 		}
-		if e == missing || e == corrupt {
+		partial := e == missing || e == corrupt
+		if partial && size < 64 {
 			continue
 		}
-		if e != nil {
+		if e != nil && !partial {
 			return e
 		}
 		p.sawMetadata = true
 		if e = p.load(path); e == insufficient {
 			continue
 		} else if e != nil {
+			if partial {
+				continue
+			}
 			// Another PAR2 set in the same NZB (e.g. sample.par2 or subs.par2)
 			// won't match our feature/volume names or count. Skip it and try the
 			// next PAR2 file before failing.
@@ -301,6 +341,7 @@ func (p *paritySet) inspect(dir string) (int, error) {
 	}
 	repairSlot.Lock()
 	defer repairSlot.Unlock()
+	p.useScan = false
 	status, e := s.VerifyWith(dir, par2.Options{NoScan: true})
 	if e != nil {
 		return 0, e
@@ -310,6 +351,19 @@ func (p *paritySet) inspect(dir string) (int, error) {
 	for _, st := range status {
 		count += len(st.Damaged)
 		allOK = allOK && st.OK
+	}
+	if !allOK && count == 0 {
+		// Truncated/oversized/shifted file: fall back to rolling sliding-window scan.
+		status, e = s.VerifyWith(dir, par2.Options{NoScan: false})
+		if e != nil {
+			return 0, e
+		}
+		p.useScan = true
+		allOK = true
+		for _, st := range status {
+			count += len(st.Damaged)
+			allOK = allOK && st.OK
+		}
 	}
 	if allOK {
 		return 0, corrupt
@@ -328,7 +382,7 @@ func (p *paritySet) restore(dir string) error {
 	if e := disk(int64(p.detail.FileSize)); e != nil {
 		return e
 	}
-	opts := par2.Options{NoScan: true}
+	opts := par2.Options{NoScan: !p.useScan}
 	if e := s.RepairWith(dir, opts); e != nil {
 		return p.reject("repair_failed")
 	}
