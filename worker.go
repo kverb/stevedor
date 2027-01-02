@@ -27,6 +27,7 @@ type job struct {
 	id, gen                        int
 	attempt, acq, nzb, dir, prefix string
 	sourceName, originalLanguage   string
+	password                       string
 }
 
 var stopped = errors.New("control_stop")
@@ -108,6 +109,8 @@ func (j job) run() error {
 	var source string
 	if !cached {
 		j.volumes = len(m.volumes)
+		j.contentBytes = m.contentBytes
+		j.password = m.password
 		var member string
 		if j.volumes > 1 {
 			defer os.RemoveAll(j.dir + "/source.ordered")

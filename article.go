@@ -38,6 +38,7 @@ type manifest struct {
 	opaque         []mediaFile
 	sourceName     string
 	legacyStem     string
+	password       string
 	ignored        []mediaFile
 	contentBytes   int64
 	parityIndexes  int
@@ -155,13 +156,21 @@ func nzbCharsetReader(charset string, input io.Reader) (io.Reader, error) {
 	return nil, fmt.Errorf("unsupported charset %q", charset)
 }
 
+var curlyPassword = regexp.MustCompile(`\{\{([^}\r\n]{1,128})\}\}`)
+
 func parse(s string) (m manifest, e error) {
 	if len(s) > 32<<20 {
 		return m, invalid
 	}
 	var doc struct {
 		XMLName xml.Name `xml:"nzb"`
-		Files   []struct {
+		Head    struct {
+			Meta []struct {
+				Type  string `xml:"type,attr"`
+				Value string `xml:",chardata"`
+			} `xml:"meta"`
+		} `xml:"head"`
+		Files []struct {
 			Subject string    `xml:"subject,attr"`
 			Parts   []segment `xml:"segments>segment"`
 		} `xml:"file"`
@@ -171,6 +180,20 @@ func parse(s string) (m manifest, e error) {
 	dec.Entity = xml.HTMLEntity
 	if dec.Decode(&doc) != nil {
 		return m, invalid
+	}
+	for _, meta := range doc.Head.Meta {
+		switch strings.ToLower(strings.TrimSpace(meta.Type)) {
+		case "password":
+			if v := strings.TrimSpace(meta.Value); v != "" {
+				m.password = v
+			}
+		case "title", "name":
+			if m.password == "" {
+				if match := curlyPassword.FindStringSubmatch(meta.Value); match != nil {
+					m.password = match[1]
+				}
+			}
+		}
 	}
 	var payload, parity []string
 	var files []mediaFile

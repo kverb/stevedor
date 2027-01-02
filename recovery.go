@@ -29,6 +29,7 @@ func (j job) acquire(m manifest) (string, error) {
 
 func (j job) acquireMember(m manifest) (string, string, error) {
 	j.contentBytes = m.contentBytes
+	j.password = m.password
 	j.volumes = len(m.volumes)
 	var decoded int64
 	j.decoded = &decoded
@@ -46,6 +47,14 @@ func (j job) acquireMember(m manifest) (string, string, error) {
 		}
 		if e := j.fetchFile(m, path); e != nil {
 			return "", "", e
+		}
+	}
+	// Fail fast on single-file encrypted RARs without a password before spending PAR2.
+	if j.volumes == 0 && len(j.incomplete) == 0 && len(m.pars) > 0 && j.password == "" {
+		if r, err := rar.OpenReader(src, rar.MaxDictionarySize(256<<20)); errors.Is(err, rar.ErrArchiveEncrypted) {
+			return "", "", password
+		} else if err == nil {
+			r.Close()
 		}
 	}
 	// Complete RAR sets retain their inline verification path. All
@@ -107,7 +116,7 @@ func (j *job) extractAcquired(m manifest, src string) (string, string, error) {
 		if e = j.stage("extract"); e != nil {
 			return "", "", e
 		}
-		return extractSeven(src, j.dir+"/media", j.volumes)
+		return extractSeven(src, j.dir+"/media", j.volumes, j.password)
 	}
 	if string(sig[:]) == "Rar!" {
 		j.progress.update(verifying, 1, 2)
@@ -121,13 +130,13 @@ func (j *job) extractAcquired(m manifest, src string) (string, string, error) {
 				return "", "", e
 			}
 		}
-		if path, member, e := extractMember(src, "", expected, m.sourceName); e == nil {
+		if path, member, e := extractMember(src, "", expected, m.sourceName, j.password); e == nil {
 			j.progress.update(verifying, 1, 1)
 			return path, member, nil
 		} else if !errors.Is(e, unsupported) {
 			return "", "", e
 		}
-		path, member, err := extractMember(src, j.dir+"/media", expected, m.sourceName)
+		path, member, err := extractMember(src, j.dir+"/media", expected, m.sourceName, j.password)
 		if err == nil {
 			j.progress.update(verifying, 1, 1)
 		}
@@ -177,8 +186,17 @@ func extractNamed(src, dst string, expected int, name string) (string, error) {
 	return path, err
 }
 
-func rarIsSeekableSingle(src string) bool {
-	files, err := rar.List(src, rar.SkipCheck, rar.MaxDictionarySize(256<<20))
+func rarOptions(pw string) []rar.Option {
+	opts := []rar.Option{rar.MaxDictionarySize(256 << 20)}
+	if pw != "" {
+		opts = append(opts, rar.Password(pw))
+	}
+	return opts
+}
+
+func rarIsSeekableSingle(src, pw string) bool {
+	opts := append([]rar.Option{rar.SkipCheck}, rarOptions(pw)...)
+	files, err := rar.List(src, opts...)
 	if err != nil || len(files) != 1 {
 		return false
 	}
@@ -191,11 +209,15 @@ func rarIsSeekableSingle(src string) bool {
 	return ok
 }
 
-func extractMember(src, dst string, expected int, name string) (string, string, error) {
-	if dst == "" && expected > 1 && !rarIsSeekableSingle(src) {
+func extractMember(src, dst string, expected int, name string, passwords ...string) (string, string, error) {
+	pw := ""
+	if len(passwords) > 0 {
+		pw = passwords[0]
+	}
+	if dst == "" && expected > 1 && !rarIsSeekableSingle(src, pw) {
 		return "", "", refused("extract.virtual_storage", name, nil)
 	}
-	r, e := rar.OpenReader(src, rar.MaxDictionarySize(256<<20))
+	r, e := rar.OpenReader(src, rarOptions(pw)...)
 	if errors.Is(e, rar.ErrArchiveEncrypted) {
 		return "", "", password
 	}

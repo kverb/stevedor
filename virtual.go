@@ -12,8 +12,13 @@ import (
 
 // Only expose an entry after the sequential reader has checked the entire
 // archive. Seekable readers omit the checksum wrapper, which requires EOF.
-func virtual(src string) (string, string, func(), error) {
-	files, e := rar.List(src, rar.SkipCheck, rar.MaxDictionarySize(256<<20))
+func virtual(src string, passwords ...string) (string, string, func(), error) {
+	pw := ""
+	if len(passwords) > 0 {
+		pw = passwords[0]
+	}
+	opts := append([]rar.Option{rar.SkipCheck}, rarOptions(pw)...)
+	files, e := rar.List(src, opts...)
 	if e != nil || len(files) != 1 {
 		return "", "", nil, refused("virtual.list", filepath.Base(src), nil)
 	}

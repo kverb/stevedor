@@ -131,7 +131,7 @@ func (j job) packageFile(ctx context.Context, src, out string) error {
 	protocol := "file"
 	container := mediaFormat(sig[:n])
 	if string(sig[:4]) == "Rar!" {
-		url, format, close, err := virtual(src)
+		url, format, close, err := virtual(src, j.password)
 		if err != nil {
 			return err
 		}
@@ -341,7 +341,7 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		e = j.packageFile(ctx, src, tmp)
 		if errors.Is(e, unsupported) && strings.HasSuffix(src, ".rar") {
 			_ = os.RemoveAll(tmp)
-			path, member, err := extractMember(src, j.dir+"/media", max(1, j.volumes), j.sourceName)
+			path, member, err := extractMember(src, j.dir+"/media", max(1, j.volumes), j.sourceName, j.password)
 			if err != nil {
 				return "", err
 			}

@@ -144,8 +144,14 @@ func sevenFeature(files []*sevenzip.File) (*sevenzip.File, error) {
 
 // Only a single regular feature may be extracted. No member path is used
 // for output, and no partial file can become the packaging input.
-func extractSeven(src, dst string, expected int) (string, string, error) {
-	r, e := sevenzip.OpenReader(src)
+func extractSeven(src, dst string, expected int, passwords ...string) (string, string, error) {
+	var r *sevenzip.ReadCloser
+	var e error
+	if len(passwords) > 0 && passwords[0] != "" {
+		r, e = sevenzip.OpenReaderWithPassword(src, passwords[0])
+	} else {
+		r, e = sevenzip.OpenReader(src)
+	}
 	if e != nil {
 		return "", "", sevenError(e)
 	}

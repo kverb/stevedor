@@ -451,3 +451,16 @@ func TestDualPartRarAndSubtitles(t *testing.T) {
 		}
 	}
 }
+
+func TestNzbPasswordMetaAndCurly(t *testing.T) {
+	nzb1 := `<nzb><head><meta type="password">s3cr3t!</meta></head><file subject="movie.mkv"><segments><segment bytes="100" number="1">a@b</segment></segments></file></nzb>`
+	m1, err := parse(nzb1)
+	if err != nil || m1.password != "s3cr3t!" {
+		t.Fatalf("meta password parse failed: pw=%q err=%v", m1.password, err)
+	}
+	nzb2 := `<nzb><head><meta type="title">Movie.2024{{pass99}}</meta></head><file subject="movie.mkv"><segments><segment bytes="100" number="1">a@b</segment></segments></file></nzb>`
+	m2, err := parse(nzb2)
+	if err != nil || m2.password != "pass99" {
+		t.Fatalf("curly password parse failed: pw=%q err=%v", m2.password, err)
+	}
+}
