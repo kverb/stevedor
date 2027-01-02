@@ -20,7 +20,7 @@ func TestRawSplitParse(t *testing.T) {
 	}
 	for _, bad := range [][]string{
 		{"a.mkv.001"}, {"a.mkv.001", "a.mkv.003"}, {"a.mkv.001", "a.mkv.001"},
-		{"a.mkv.000", "a.mkv.001"}, {"a.mkv.001", "b.mkv.002"},
+		{"a.mkv.000", "a.mkv.002"}, {"a.mkv.001", "b.mkv.002"},
 		{"a.mkv.002", "a.mkv.001", "b.mp4"}, {"a.mkv.001", "a.mkv.002", "b.7z.001"},
 	} {
 		if _, err := parse(recentNZB(bad...)); err == nil {

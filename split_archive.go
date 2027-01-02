@@ -25,23 +25,33 @@ func metadataFile(name string) bool {
 	return false
 }
 
-var sevenPattern = regexp.MustCompile(`(?i)^(.+\.7z)\.([0-9]{3})$`)
+var sevenPattern = regexp.MustCompile(`(?i)^(.+\.7z)\.([0-9]{3,4})$`)
 
 func sevenVolume(name string) (string, int) {
 	match := sevenPattern.FindStringSubmatch(name)
 	if match == nil {
-		return "", 0
+		return "", -1
 	}
 	return match[1], int(number(match[2]))
 }
 
 func (m *manifest) splitSeven(files []mediaFile) error {
+	zeroBased := false
+	for _, f := range files {
+		if stem, n := sevenVolume(f.Name); stem != "" && n == 0 {
+			zeroBased = true
+			break
+		}
+	}
 	for _, f := range files {
 		stem, n := sevenVolume(f.Name)
 		if stem == "" {
 			continue
 		}
-		if n == 0 || n > len(files) {
+		if zeroBased {
+			n++
+		}
+		if n < 1 || n > len(files) {
 			return invalid
 		}
 		if m.seven != "" && !strings.EqualFold(stem, m.seven) {
@@ -69,7 +79,7 @@ func (m *manifest) splitSeven(files []mediaFile) error {
 		}
 	}
 	for _, f := range files {
-		if _, n := sevenVolume(f.Name); n > 0 {
+		if stem, _ := sevenVolume(f.Name); stem != "" {
 			continue
 		}
 		if !metadataFile(f.Name) {

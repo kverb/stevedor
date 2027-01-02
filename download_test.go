@@ -464,3 +464,24 @@ func TestNzbPasswordMetaAndCurly(t *testing.T) {
 		t.Fatalf("curly password parse failed: pw=%q err=%v", m2.password, err)
 	}
 }
+
+func TestSplitFormatsZeroIndexedAndFourDigit(t *testing.T) {
+	// .mp4.000 / .mp4.001 zero-indexed raw split
+	nzb1 := `<nzb>
+  <file subject='"Clip.mp4.000" yEnc (1/1)'><segments><segment bytes="500" number="1">a@b</segment></segments></file>
+  <file subject='"Clip.mp4.001" yEnc (1/1)'><segments><segment bytes="500" number="1">c@b</segment></segments></file>
+</nzb>`
+	m1, err := parse(nzb1)
+	if err != nil || m1.rawStem != "Clip.mp4" || len(m1.volumes) != 2 {
+		t.Fatalf("mp4.000 split failed: stem=%q vols=%d err=%v", m1.rawStem, len(m1.volumes), err)
+	}
+	// .7z.0001 / .7z.0002 4-digit split
+	nzb2 := `<nzb>
+  <file subject='"Movie.7z.0001" yEnc (1/1)'><segments><segment bytes="500" number="1">a@b</segment></segments></file>
+  <file subject='"Movie.7z.0002" yEnc (1/1)'><segments><segment bytes="500" number="1">c@b</segment></segments></file>
+</nzb>`
+	m2, err := parse(nzb2)
+	if err != nil || m2.seven != "Movie.7z" || len(m2.volumes) != 2 {
+		t.Fatalf("7z.0001 split failed: seven=%q vols=%d err=%v", m2.seven, len(m2.volumes), err)
+	}
+}

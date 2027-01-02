@@ -106,17 +106,17 @@ func (j *job) extractAcquired(m manifest, src string) (string, string, error) {
 		return "", "", corrupt
 	}
 	if m.rawStem != "" {
-		if mediaFormat(sig[:]) != "mkv" {
+		if f := mediaFormat(sig[:]); f != "mkv" && f != "mp4" {
 			return "", "", refused("acquire.raw_signature", m.rawStem, sig[:])
 		}
 		j.progress.update(verifying, 1, 1)
 		return src, m.rawStem, nil
 	}
-	if m.seven != "" {
+	if m.seven != "" || string(sig[:]) == "7z\xbc\xaf" {
 		if e = j.stage("extract"); e != nil {
 			return "", "", e
 		}
-		return extractSeven(src, j.dir+"/media", j.volumes, j.password)
+		return extractSeven(src, j.dir+"/media", max(1, j.volumes), j.password)
 	}
 	if string(sig[:]) == "Rar!" {
 		j.progress.update(verifying, 1, 2)

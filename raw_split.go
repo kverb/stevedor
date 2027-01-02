@@ -8,21 +8,31 @@ import (
 	"strings"
 )
 
-var rawPattern = regexp.MustCompile(`(?i)^([^/\\:\x00]+\.mkv)\.([0-9]{3})$`)
+var rawPattern = regexp.MustCompile(`(?i)^([^/\\:\x00]+\.(?:mkv|mp4|m4v))\.([0-9]{3,4})$`)
 
 func rawVolume(name string) (string, int) {
 	match := rawPattern.FindStringSubmatch(name)
 	if match == nil {
-		return "", 0
+		return "", -1
 	}
 	return match[1], int(number(match[2]))
 }
 
 func (m *manifest) splitMKV(files []mediaFile) error {
+	zeroBased := false
+	for _, f := range files {
+		if stem, n := rawVolume(f.Name); stem != "" && n == 0 {
+			zeroBased = true
+			break
+		}
+	}
 	for _, f := range files {
 		stem, n := rawVolume(f.Name)
 		if stem == "" {
 			continue
+		}
+		if zeroBased {
+			n++
 		}
 		if n < 1 || n > len(files) {
 			return invalid
@@ -52,7 +62,7 @@ func (m *manifest) splitMKV(files []mediaFile) error {
 		}
 	}
 	for _, f := range files {
-		if _, n := rawVolume(f.Name); n != 0 {
+		if stem, _ := rawVolume(f.Name); stem != "" {
 			continue
 		}
 		if !metadataFile(f.Name) {
