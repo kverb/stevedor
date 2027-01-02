@@ -457,7 +457,15 @@ func TestFeatureSelection(t *testing.T) {
 func TestDecodeBlankPrefix(t *testing.T) {
 	data := []byte("payload")
 	raw := post(data, 1, 0, len(data))
-	for prefix, valid := range map[string]bool{"\n": true, "\r\n\r\n": true, "\n\n\n\n": true, "\n\n\n\n\n": false, "\ntext\n": false, " \n": false} {
+	for prefix, valid := range map[string]bool{
+		"\n":                        true,
+		"\r\n\r\n":                  true,
+		"\n\n\n\n":                  true,
+		"\n\n\n\n\n":                true,
+		"\ntext\n":                  true,
+		" \n":                       true,
+		strings.Repeat("x\n", 70):   false,
+	} {
 		p, err := decode(append([]byte(prefix), raw...), 1)
 		if valid {
 			if err != nil || !bytes.Equal(p.data, data) {

@@ -373,10 +373,17 @@ func decode(raw []byte, num int) (p part, err error) {
 	}
 	head, name, ok := strings.Cut(beginLine, " name=")
 	if ok {
-		if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
-			name = name[i+1:]
+		rawName := strings.TrimSpace(name)
+		for _, seg := range strings.FieldsFunc(rawName, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if seg == ".." {
+				return p, refused("decode.article_name", name, nil)
+			}
 		}
-		name = strings.TrimSpace(name)
+		if i := strings.LastIndexAny(rawName, "/\\"); i >= 0 {
+			name = rawName[i+1:]
+		} else {
+			name = rawName
+		}
 	}
 	if !ok || name == "" || name == ".." {
 		return p, refused("decode.article_name", name, nil)
