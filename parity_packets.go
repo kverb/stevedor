@@ -30,13 +30,26 @@ type paritySet struct {
 	holes       []*downloadFailure
 }
 
-// Some posts protect the video and its NFO, SRR or artwork together.
-// Allow only sidecars actually listed in this NZB. Never use posted paths.
+// Some posts protect the video or RAR volumes along with their NFO, SRR, SFV
+// or artwork together. Allow only sidecars actually listed in this NZB.
+// Never use posted paths.
 func (p *paritySet) maxFiles() int {
 	if p.volumes == 0 && p.source != "" {
 		return 1 + min(len(p.extras), 32)
 	}
-	return max(1, p.volumes)
+	return max(1, p.volumes) + min(len(p.extras), 32)
+}
+
+func (p *paritySet) matchExtra(posted string, size uint64) string {
+	if !metadataFile(posted) || size > 16<<20 {
+		return ""
+	}
+	for k, f := range p.extras {
+		if strings.EqualFold(posted, f.Name) {
+			return fmt.Sprintf("ignored-%d", k)
+		}
+	}
+	return ""
 }
 
 func (p *paritySet) close() {
@@ -163,13 +176,7 @@ func (p *paritySet) load(path string) error {
 		posted := string(bytes.TrimRight(desc[56:], "\x00"))
 		if p.volumes == 0 && p.detail.Files > 1 {
 			if !strings.EqualFold(posted, p.source) {
-				name = ""
-				for k, f := range p.extras {
-					if strings.EqualFold(posted, f.Name) && metadataFile(posted) && binary.LittleEndian.Uint64(desc[48:]) <= 16<<20 {
-						name = fmt.Sprintf("ignored-%d", k)
-						break
-					}
-				}
+				name = p.matchExtra(posted, binary.LittleEndian.Uint64(desc[48:]))
 			}
 			if name == "" || names[name] {
 				return p.reject("file_name")
@@ -190,27 +197,33 @@ func (p *paritySet) load(path string) error {
 			}
 		} else if p.volumes > 0 {
 			var n int
+			matched := true
 			if p.seven != "" {
 				stem, index := sevenVolume(posted)
 				if !strings.EqualFold(stem, p.seven) {
-					return p.reject("file_name")
+					matched = false
 				}
 				n = index
 			} else if p.legacyStem != "" {
-				stem, index := classicVolume(string(bytes.TrimRight(desc[56:], "\x00")))
+				stem, index := classicVolume(posted)
 				if !strings.EqualFold(stem, p.legacyStem) {
-					return p.reject("file_name")
+					matched = false
 				}
 				n = index
 			} else {
 				match := volumePattern.FindSubmatch(desc[56:])
 				if match == nil {
-					return p.reject("file_name")
+					matched = false
+				} else {
+					n = int(number(string(match[1])))
 				}
-				n = int(number(string(match[1])))
 			}
-			name = archivePath("source", n, p.legacyStem != "", p.seven != "")
-			if n < 1 || n > p.volumes || names[name] {
+			if matched && n >= 1 && n <= p.volumes {
+				name = archivePath("source", n, p.legacyStem != "", p.seven != "")
+			} else {
+				name = p.matchExtra(posted, binary.LittleEndian.Uint64(desc[48:]))
+			}
+			if name == "" || names[name] {
 				return p.reject("file_name")
 			}
 		}

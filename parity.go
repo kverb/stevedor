@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 
 	"github.com/joamag/parchive-go/par2"
 )
@@ -205,7 +206,7 @@ func (p *paritySet) inspect(dir string) (int, error) {
 		if d.Size == 0 || d.Size > 256<<30 {
 			return 0, p.reject("file_size")
 		}
-		if p.volumes > 0 || d.Name == "source" {
+		if (p.volumes > 0 && !strings.HasPrefix(d.Name, "ignored-")) || d.Name == "source" {
 			total += int64(d.Size)
 		}
 		if len(d.Slices) > maxSourceSlices || uint64(len(d.Slices)) != 1+(d.Size-1)/s.SliceSize {
@@ -308,7 +309,7 @@ func (p *paritySet) matchesAll(dir string) (bool, error) {
 	for _, d := range p.set.Files {
 		// A complete media digest is enough. When damaged, retain every
 		// descriptor in Main order so parity slice offsets remain correct.
-		if p.volumes == 0 && len(p.extras) > 0 && d.Name != "source" {
+		if strings.HasPrefix(d.Name, "ignored-") || (p.volumes == 0 && len(p.extras) > 0 && d.Name != "source") {
 			continue
 		}
 		if ok, e := matchesSource(dir, d); e != nil || !ok {
