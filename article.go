@@ -124,6 +124,26 @@ func (m *manifest) selectFeature(files []mediaFile) error {
 	return nil
 }
 
+func nzbCharsetReader(charset string, input io.Reader) (io.Reader, error) {
+	c := strings.ToLower(strings.TrimSpace(charset))
+	switch c {
+	case "utf-8", "utf8", "us-ascii", "ascii":
+		return input, nil
+	case "iso-8859-1", "latin1", "latin-1", "windows-1252", "cp1252":
+		raw, err := io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+		var b strings.Builder
+		b.Grow(len(raw) * 2)
+		for _, ch := range raw {
+			b.WriteRune(rune(ch))
+		}
+		return strings.NewReader(b.String()), nil
+	}
+	return nil, fmt.Errorf("unsupported charset %q", charset)
+}
+
 func parse(s string) (m manifest, e error) {
 	if len(s) > 8<<20 {
 		return m, invalid
@@ -135,7 +155,10 @@ func parse(s string) (m manifest, e error) {
 			Parts   []segment `xml:"segments>segment"`
 		} `xml:"file"`
 	}
-	if xml.Unmarshal([]byte(s), &doc) != nil {
+	dec := xml.NewDecoder(strings.NewReader(s))
+	dec.CharsetReader = nzbCharsetReader
+	dec.Entity = xml.HTMLEntity
+	if dec.Decode(&doc) != nil {
 		return m, invalid
 	}
 	var payload, parity []string
@@ -147,11 +170,12 @@ func parse(s string) (m manifest, e error) {
 		var size int64
 		seen := map[int]bool{}
 		if len(file.Parts) == 0 {
-			return m, invalid
+			continue
 		}
-		for i, p := range file.Parts {
+		cleanParts := make([]segment, 0, len(file.Parts))
+		for _, p := range file.Parts {
 			id := strings.TrimSpace(p.ID)
-			if len(id) > 480 || strings.Count(id, "@") != 1 || strings.HasPrefix(id, "@") || strings.HasSuffix(id, "@") || p.Number <= 0 || seen[p.Number] || p.Bytes <= 0 || p.Bytes > maxWireArticle {
+			if len(id) > 480 || strings.Count(id, "@") != 1 || strings.HasPrefix(id, "@") || strings.HasSuffix(id, "@") || p.Number <= 0 || p.Bytes <= 0 || p.Bytes > maxWireArticle {
 				return m, invalid
 			}
 			for _, c := range id {
@@ -159,8 +183,12 @@ func parse(s string) (m manifest, e error) {
 					return m, invalid
 				}
 			}
-			file.Parts[i].ID = id
+			if seen[p.Number] {
+				continue
+			}
+			p.ID = id
 			seen[p.Number] = true
+			cleanParts = append(cleanParts, p)
 			if par {
 				parity = append(parity, id)
 			} else {
@@ -168,6 +196,7 @@ func parse(s string) (m manifest, e error) {
 				size += int64(p.Bytes)
 			}
 		}
+		file.Parts = cleanParts
 		if par {
 			if len(m.pars) >= 64 {
 				return m, refused("parse.parity_limit", mediaName(file.Subject), nil)
@@ -285,24 +314,32 @@ func number(s string) int64 {
 func decode(raw []byte, num int) (p part, err error) {
 	p.whole = -1
 	scan := bufio.NewScanner(bytes.NewReader(raw))
-	// Some posters include a blank line before the yEnc envelope.
-	// Never skip arbitrary preambles or whitespace inside the body.
-	for blanks := 0; ; blanks++ {
-		if !scan.Scan() {
-			return p, corrupt
-		}
-		if len(scan.Bytes()) != 0 {
+	scan.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	// Skip preamble/blank lines before =ybegin (up to 64 lines).
+	foundBegin := false
+	for pre := 0; pre < 64 && scan.Scan(); pre++ {
+		if strings.HasPrefix(scan.Text(), "=ybegin ") {
+			foundBegin = true
 			break
 		}
-		if blanks == 4 {
-			return p, corrupt
-		}
 	}
-	if !strings.HasPrefix(scan.Text(), "=ybegin ") {
+	if !foundBegin {
 		return p, corrupt
 	}
-	head, name, ok := strings.Cut(scan.Text(), " name=")
-	if !ok || name == "" || strings.ContainsAny(name, "/\\") || name == ".." {
+	beginLine := scan.Text()
+	var inlinePart string
+	if idx := strings.Index(beginLine, " =ypart "); idx > 0 {
+		inlinePart = beginLine[idx+1:]
+		beginLine = beginLine[:idx]
+	}
+	head, name, ok := strings.Cut(beginLine, " name=")
+	if ok {
+		if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
+			name = name[i+1:]
+		}
+		name = strings.TrimSpace(name)
+	}
+	if !ok || name == "" || name == ".." {
 		return p, refused("decode.article_name", name, nil)
 	}
 	h := fields(head)
@@ -311,13 +348,20 @@ func decode(raw []byte, num int) (p part, err error) {
 	if p.total <= 0 || end > 256<<30 {
 		return p, corrupt
 	}
-	if h["part"] != "" {
-		if number(h["part"]) != int64(num) || !scan.Scan() || !strings.HasPrefix(scan.Text(), "=ypart ") {
-			return p, corrupt
+	if h["part"] != "" || inlinePart != "" {
+		partLine := inlinePart
+		if partLine == "" {
+			if !scan.Scan() || !strings.HasPrefix(scan.Text(), "=ypart ") {
+				return p, corrupt
+			}
+			partLine = scan.Text()
 		}
-		f := fields(scan.Text())
+		f := fields(partLine)
 		p.start = number(f["begin"]) - 1
 		end = number(f["end"])
+		if end > p.total && end <= 256<<30 {
+			p.total = end
+		}
 	}
 	if p.start < 0 || end > p.total || end <= p.start || end-p.start > 4<<20 {
 		return p, corrupt
@@ -327,7 +371,8 @@ func decode(raw []byte, num int) (p part, err error) {
 		line := scan.Bytes()
 		if bytes.HasPrefix(line, []byte("=yend ")) {
 			f := fields(string(line))
-			if number(f["size"]) != int64(len(p.data)) || p.start+int64(len(p.data)) != end || scan.Scan() || scan.Err() != nil {
+			yendSize := number(f["size"])
+			if (yendSize != int64(len(p.data)) && yendSize != p.total) || p.start+int64(len(p.data)) != end || scan.Err() != nil {
 				return p, corrupt
 			}
 			for _, key := range []string{"pcrc32", "crc32"} {

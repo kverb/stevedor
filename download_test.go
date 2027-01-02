@@ -385,3 +385,48 @@ func TestNNTPStatusAndMissingNoRetry(t *testing.T) {
 		t.Fatalf("expected NNTP connection to remain open after 430")
 	}
 }
+
+func TestYencAndNzbQuirks(t *testing.T) {
+	// 1. ISO-8859-1 NZB with HTML entity, empty <file>, and duplicate segment number
+	nzb := `<?xml version="1.0" encoding="iso-8859-1"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file subject="empty.nfo"><segments></segments></file>
+  <file subject="Am&eacute;lie.2001.1080p.mkv (1/1)">
+    <segments>
+      <segment bytes="1000" number="1">a1@fixture</segment>
+      <segment bytes="1000" number="1">a1-dup@fixture</segment>
+    </segments>
+  </file>
+</nzb>`
+	m, err := parse(nzb)
+	if err != nil {
+		t.Fatalf("parse iso-8859-1/HTML-entity/dup-seg NZB failed: %v", err)
+	}
+	if len(m.segments) != 1 || m.segments[0].ID != "a1@fixture" {
+		t.Fatalf("unexpected segments: %+v", m.segments)
+	}
+
+	// 2. yEnc with preamble lines, inline =ypart, mismatched part=, path in name=,
+	// whole-file size in =yend, and trailing signature lines after =yend
+	payload := []byte("hello world yenc quirks test")
+	crc := crc32.ChecksumIEEE(payload)
+	var enc bytes.Buffer
+	for _, b := range payload {
+		v := b + 42
+		if v == 0 || v == '\n' || v == '\r' || v == '=' {
+			enc.WriteByte('=')
+			enc.WriteByte(v + 64)
+		} else {
+			enc.WriteByte(v)
+		}
+	}
+	raw := fmt.Sprintf("Preamble line 1\n\nPreamble line 2\n=ybegin part=99 line=128 size=100 name=SubDir/movie.mkv =ypart begin=1 end=%d\n%s\n=yend size=100 pcrc32=%08x\n\n-- trailing sig\n",
+		len(payload), enc.String(), crc)
+	p, err := decode([]byte(raw), 1)
+	if err != nil {
+		t.Fatalf("decode quirky yEnc failed: %v", err)
+	}
+	if !bytes.Equal(p.data, payload) || p.start != 0 || p.total != 100 {
+		t.Fatalf("decoded mismatch: data=%q start=%d total=%d", p.data, p.start, p.total)
+	}
+}
