@@ -430,3 +430,24 @@ func TestYencAndNzbQuirks(t *testing.T) {
 		t.Fatalf("decoded mismatch: data=%q start=%d total=%d", p.data, p.start, p.total)
 	}
 }
+
+func TestDualPartRarAndSubtitles(t *testing.T) {
+	nzb := `<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file subject='"Movie.2024.part01.rar" yEnc (1/1)'><segments><segment bytes="500000" number="1">m1@fixture</segment></segments></file>
+  <file subject='"Movie.2024.part02.rar" yEnc (1/1)'><segments><segment bytes="500000" number="1">m2@fixture</segment></segments></file>
+  <file subject='"Movie.2024.Subs.part01.rar" yEnc (1/1)'><segments><segment bytes="5000" number="1">s1@fixture</segment></segments></file>
+  <file subject='"Movie.2024.en.srt" yEnc (1/1)'><segments><segment bytes="2000" number="1">sub1@fixture</segment></segments></file>
+</nzb>`
+	m, err := parse(nzb)
+	if err != nil {
+		t.Fatalf("parse dual part RAR + srt failed: %v", err)
+	}
+	if len(m.volumes) != 2 || len(m.ignored) != 2 {
+		t.Fatalf("expected 2 main volumes and 2 ignored extras, got volumes=%d ignored=%d", len(m.volumes), len(m.ignored))
+	}
+	for _, ext := range []string{"a.srt", "a.sub", "a.idx", "a.ass", "a.ssa", "a.sup", "a.vtt"} {
+		if !metadataFile(ext) {
+			t.Errorf("expected metadataFile(%q) == true", ext)
+		}
+	}
+}

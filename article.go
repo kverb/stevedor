@@ -164,6 +164,13 @@ func parse(s string) (m manifest, e error) {
 	var payload, parity []string
 	var files []mediaFile
 	var classicName string
+	type partSet struct {
+		vols       map[int][]segment
+		rawFiles   []mediaFile
+		sourceName string
+		bytes      int64
+	}
+	partSets := map[string]*partSet{}
 	vols := map[int][]segment{}
 	for _, file := range doc.Files {
 		par := strings.Contains(strings.ToLower(file.Subject), ".par2")
@@ -207,16 +214,30 @@ func parse(s string) (m manifest, e error) {
 				m.parityIndexes++
 				m.pars = append([][]segment{file.Parts}, m.pars...)
 			}
-		} else if match := volumePattern.FindStringSubmatch(file.Subject); match != nil {
-			m.contentBytes += size
-			n := int(number(match[1]))
-			if n < 1 || n > 1000 || vols[n] != nil {
+		} else if loc := volumePattern.FindStringSubmatchIndex(file.Subject); loc != nil {
+			n := int(number(file.Subject[loc[2]:loc[3]]))
+			if n < 1 || n > 1000 {
 				return m, invalid
 			}
-			if n == 1 {
-				m.sourceName = mediaName(file.Subject)
+			name := mediaName(file.Subject)
+			stem := ""
+			if nloc := volumePattern.FindStringIndex(name); nloc != nil {
+				stem = strings.ToLower(name[:nloc[0]])
 			}
-			vols[n] = file.Parts
+			ps := partSets[stem]
+			if ps == nil {
+				ps = &partSet{vols: map[int][]segment{}}
+				partSets[stem] = ps
+			}
+			if ps.vols[n] != nil {
+				return m, invalid
+			}
+			ps.vols[n] = file.Parts
+			ps.bytes += size
+			ps.rawFiles = append(ps.rawFiles, mediaFile{name, size, file.Parts})
+			if n == 1 {
+				ps.sourceName = name
+			}
 		} else {
 			name := mediaName(file.Subject)
 			if stem, n := classicVolume(name); n > 1 {
@@ -227,6 +248,23 @@ func parse(s string) (m manifest, e error) {
 				m.legacyStem = stem
 			}
 			files = append(files, mediaFile{name, size, file.Parts})
+		}
+	}
+	if len(partSets) > 0 {
+		var bestStem string
+		var best *partSet
+		for stem, ps := range partSets {
+			if best == nil || ps.bytes > best.bytes || (ps.bytes == best.bytes && stem < bestStem) {
+				bestStem, best = stem, ps
+			}
+		}
+		vols = best.vols
+		m.contentBytes += best.bytes
+		m.sourceName = best.sourceName
+		for stem, ps := range partSets {
+			if stem != bestStem {
+				files = append(files, ps.rawFiles...)
+			}
 		}
 	}
 	if len(payload) == 0 || len(payload) > 100000 {
@@ -272,6 +310,7 @@ func parse(s string) (m manifest, e error) {
 		for _, f := range extras {
 			name := strings.ToLower(f.Name)
 			smallExtra := f.Bytes < m.contentBytes/10 && (strings.HasSuffix(name, ".subs.rar") ||
+				(strings.Contains(name, "subs") && strings.HasSuffix(name, ".rar")) ||
 				subordinate.MatchString(name) && sampleVideo.MatchString(name))
 			if !metadataFile(name) && !smallExtra {
 				return m, refused("parse.archive_extra", f.Name, nil)

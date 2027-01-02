@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -207,9 +208,20 @@ func extractMember(src, dst string, expected int, name string) (string, string, 
 		if h.Encrypted || h.HeaderEncrypted {
 			return "", "", password
 		}
-		if entries >= 128 || !h.Mode().IsRegular() || h.LinkType != 0 || h.IsDir || strings.ContainsAny(h.Name, "/\\:\x00") || h.Name == ".." || h.Name == "" || h.UnKnownSize || h.UnPackedSize < 0 || h.UnPackedSize > 128<<30 {
+		clean := strings.TrimSuffix(strings.ReplaceAll(h.Name, "\\", "/"), "/")
+		if entries >= 128 || h.LinkType != 0 || strings.ContainsAny(h.Name, ":\x00") || !fs.ValidPath(clean) || clean == "." {
 			return "", "", refused("extract.entry", h.Name, nil)
 		}
+		if h.IsDir {
+			if h.UnPackedSize != 0 {
+				return "", "", refused("extract.entry", h.Name, nil)
+			}
+			continue
+		}
+		if !h.Mode().IsRegular() || h.UnKnownSize || h.UnPackedSize < 0 || h.UnPackedSize > 128<<30 {
+			return "", "", refused("extract.entry", h.Name, nil)
+		}
+		baseName := filepath.Base(clean)
 		if dst == "" && (entries > 0 || h.Solid || (expected == 1 && h.PackedSize != h.UnPackedSize)) {
 			return "", "", refused("extract.virtual_storage", h.Name, nil)
 		}
@@ -222,11 +234,11 @@ func extractMember(src, dst string, expected int, name string) (string, string, 
 			}
 			feature, size = "", 0
 		}
-		sample := subordinate.MatchString(h.Name) && sampleVideo.MatchString(h.Name)
+		sample := subordinate.MatchString(clean) && sampleVideo.MatchString(baseName)
 		var out io.Writer = io.Discard
 		var file *os.File
 		switch {
-		case metadataFile(h.Name):
+		case metadataFile(baseName):
 			metadata += h.UnPackedSize
 			if metadata > 64<<20 {
 				return "", "", refused("extract.metadata", h.Name, nil)
@@ -240,7 +252,7 @@ func extractMember(src, dst string, expected int, name string) (string, string, 
 			if feature != "" || h.UnPackedSize == 0 {
 				return "", "", refused("extract.multiple_features", h.Name, nil)
 			}
-			feature, size = h.Name, h.UnPackedSize
+			feature, size = baseName, h.UnPackedSize
 			firstSample = entries == 0 && sample
 			if dst != "" {
 				if e = disk(size * 2); e != nil {

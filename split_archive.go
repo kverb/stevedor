@@ -18,7 +18,8 @@ var sampleVideo = regexp.MustCompile(`(?i)\.(mkv|mp4|m4v|avi)$`)
 
 func metadataFile(name string) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".nfo", ".sfv", ".srr", ".nzb", ".txt", ".jpg", ".jpeg", ".png":
+	case ".nfo", ".sfv", ".srr", ".nzb", ".txt", ".jpg", ".jpeg", ".png",
+		".srt", ".sub", ".idx", ".ass", ".ssa", ".sup", ".vtt":
 		return true
 	}
 	return false
@@ -91,7 +92,8 @@ func archivePath(base string, n int, classic, seven bool) string {
 // feature, and bound the data a solid archive could require skipping.
 func sevenFeature(files []*sevenzip.File) (*sevenzip.File, error) {
 	var feature *sevenzip.File
-	var metadata uint64
+	var firstSample bool
+	var metadata, samples uint64
 	for _, f := range files {
 		name := strings.TrimSuffix(f.Name, "/")
 		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\:\x00") {
@@ -110,6 +112,21 @@ func sevenFeature(files []*sevenzip.File) (*sevenzip.File, error) {
 			}
 			continue
 		}
+		sample := subordinate.MatchString(name) && sampleVideo.MatchString(name)
+		if feature != nil && firstSample && !sample {
+			samples += feature.UncompressedSize
+			if samples > 512<<20 {
+				return nil, refused("7z.samples", feature.Name, nil)
+			}
+			feature, firstSample = nil, false
+		}
+		if feature != nil && sample {
+			samples += f.UncompressedSize
+			if samples > 512<<20 {
+				return nil, refused("7z.samples", f.Name, nil)
+			}
+			continue
+		}
 		if feature != nil {
 			return nil, refused("7z.multiple_features", f.Name, nil)
 		}
@@ -117,8 +134,9 @@ func sevenFeature(files []*sevenzip.File) (*sevenzip.File, error) {
 			return nil, refused("7z.member", f.Name, nil)
 		}
 		feature = f
+		firstSample = sample
 	}
-	if feature == nil {
+	if feature == nil || samples*10 >= feature.UncompressedSize {
 		return nil, refused("7z.no_feature", "", nil)
 	}
 	return feature, nil
