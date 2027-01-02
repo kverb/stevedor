@@ -131,7 +131,23 @@ func (r *rutterClient) call(route string, body any, decode func(*json.Decoder) e
 	return decode(json.NewDecoder(io.LimitReader(resp.Body, limit)))
 }
 
+func localInflightCount(origin string) (int, error) {
+	var n int
+	err := db.QueryRow(`SELECT count(*) FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
+ WHERE a.origin=? AND (a.phase='claimed' OR (a.phase='active' AND coalesce(j.state,'') NOT IN ('complete','failed','cancelled','paused')))`, origin).Scan(&n)
+	return n, err
+}
+
 func (r *rutterClient) poll() error {
+	inflight, err := localInflightCount(r.origin)
+	if err != nil {
+		return err
+	}
+	slots := activeSlots()
+	if inflight >= slots {
+		return nil
+	}
+	budget := (slots - inflight) + 2
 	return r.call("assignments", nil, func(d *json.Decoder) error {
 		// Decode one payload at a time. Only a successful claim can create a job.
 		for _, want := range []any{json.Delim('{'), "assignments", json.Delim('[')} {
@@ -139,6 +155,8 @@ func (r *rutterClient) poll() error {
 				return errors.New("invalid assignments")
 			}
 		}
+		var seen []string
+		stored := 0
 		for d.More() {
 			var a assignment
 			if e := d.Decode(&a); e != nil {
@@ -147,15 +165,31 @@ func (r *rutterClient) poll() error {
 			if a.Attempt == "" || len(a.Attempt) > 256 || a.Generation <= 0 || a.Request <= 0 {
 				return errors.New("invalid assignment identity")
 			}
-			if _, e := db.Exec(`INSERT INTO rutter_attempts(origin,attempt,generation,request_id,nzb,original_language)
+			if stored < budget {
+				if _, e := db.Exec(`INSERT INTO rutter_attempts(origin,attempt,generation,request_id,nzb,original_language)
     VALUES(?,?,?,?,?,?) ON CONFLICT(origin,attempt,generation) DO NOTHING`, r.origin, a.Attempt, a.Generation, a.Request, a.XML, a.OriginalLanguage); e != nil {
-				return e
+					return e
+				}
+				seen = append(seen, a.Attempt)
+				stored++
 			}
 		}
 		for _, want := range []json.Delim{']', '}'} {
 			if tok, e := d.Token(); e != nil || tok != want {
 				return errors.New("incomplete assignments")
 			}
+		}
+		// Drop stale un-claimed rows that are no longer at the front of the remote queue.
+		if len(seen) == 0 {
+			_, _ = db.Exec("DELETE FROM rutter_attempts WHERE origin=? AND phase='claim'", r.origin)
+		} else {
+			args := []any{r.origin}
+			holders := make([]string, len(seen))
+			for i, s := range seen {
+				holders[i] = "?"
+				args = append(args, s)
+			}
+			_, _ = db.Exec("DELETE FROM rutter_attempts WHERE origin=? AND phase='claim' AND attempt NOT IN ("+strings.Join(holders, ",")+")", args...)
 		}
 		return nil
 	})
@@ -189,7 +223,12 @@ func (r *rutterClient) run() {
 // A single sender owns the acknowledgement cursor. Never hold SQLite
 // rows or a transaction while waiting for the Worker.
 func (r *rutterClient) sync() error {
-	rows, e := db.Query(`SELECT a.id,a.retries FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
+	inflight, e := localInflightCount(r.origin)
+	if e != nil {
+		return e
+	}
+	slots := activeSlots()
+	rows, e := db.Query(`SELECT a.id,a.retries,a.phase FROM rutter_attempts a LEFT JOIN jobs j ON j.id=a.job
  WHERE origin=? AND phase NOT IN ('done','fenced') AND due<=unixepoch()
  AND (phase!='active' OR reached>sent OR j.state IN ('failed','cancelled','committing',
  'download','verify','par2_verify','extract','package','upload'))
@@ -201,11 +240,12 @@ func (r *rutterClient) sync() error {
 	type pending struct {
 		id      int64
 		retries int
+		phase   string
 	}
 	var todo []pending
 	for rows.Next() {
 		var p pending
-		if e = rows.Scan(&p.id, &p.retries); e != nil {
+		if e = rows.Scan(&p.id, &p.retries, &p.phase); e != nil {
 			return e
 		}
 		todo = append(todo, p)
@@ -214,10 +254,18 @@ func (r *rutterClient) sync() error {
 		return e
 	}
 	for _, p := range todo {
+		if p.phase == "claim" && inflight >= slots {
+			continue
+		}
 		if e = r.advance(p.id); e != nil {
 			log.Printf("Rutter delivery %d: %v", p.id, e)
 			if _, e = db.Exec("UPDATE rutter_attempts SET retries=retries+1,due=? WHERE id=?", time.Now().Add(retryDelay(p.retries)).Unix(), p.id); e != nil {
 				return e
+			}
+		} else if p.phase == "claim" {
+			var newPhase string
+			if err := db.QueryRow("SELECT phase FROM rutter_attempts WHERE id=?", p.id).Scan(&newPhase); err == nil && newPhase == "claimed" {
+				inflight++
 			}
 		}
 	}

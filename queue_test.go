@@ -82,3 +82,63 @@ func TestRemoteQueuePreemption(t *testing.T) {
 		t.Fatal("packaging interrupted or resume lost")
 	}
 }
+
+func TestSlotGatedClaimingAndWorkerID(t *testing.T) {
+	fixture(t)
+	t.Setenv("STEVEDOR_WORKER", "stevedor-test-node")
+	t.Setenv("ACTIVE_JOBS", "1")
+	var claimed []string
+	var reportedWorker string
+	r := remoteFixture(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/api/agent/assignments":
+			json.NewEncoder(w).Encode(map[string]any{
+				"assignments": []assignment{
+					{attemptKey: attemptKey{"att-1", 1}, Request: 1, XML: "<nzb/>"},
+					{attemptKey: attemptKey{"att-2", 1}, Request: 2, XML: "<nzb/>"},
+					{attemptKey: attemptKey{"att-3", 1}, Request: 3, XML: "<nzb/>"},
+				},
+			})
+		case "/api/agent/claim":
+			var body agentReport
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			claimed = append(claimed, body.Attempt)
+			json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "attempt_id": body.Attempt, "generation": body.Generation,
+				"request_id": len(claimed), "state": "claimed",
+			})
+		case "/api/agent/queue":
+			var body struct {
+				Worker string `json:"worker"`
+				Slots  int    `json:"slots"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			reportedWorker = body.Worker
+			json.NewEncoder(w).Encode(map[string]any{"controls": []queueControl{}})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	r.sinkReady = true
+	mustRemote(t, r.poll())
+	mustRemote(t, r.sync())
+	if len(claimed) != 1 || claimed[0] != "att-1" {
+		t.Fatalf("expected exactly 1 claimed job for 1 slot, got %v", claimed)
+	}
+	// Polling & syncing again while att-1 is still claimed must not claim att-2
+	mustRemote(t, r.poll())
+	mustRemote(t, r.sync())
+	if len(claimed) != 1 {
+		t.Fatalf("expected no additional claims while slot is full, got %v", claimed)
+	}
+	mustRemote(t, r.queueSync())
+	if reportedWorker != "stevedor-test-node" {
+		t.Fatalf("expected worker id stevedor-test-node, got %q", reportedWorker)
+	}
+}

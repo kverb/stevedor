@@ -4,8 +4,20 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log"
+	"os"
+	"strings"
 	"time"
 )
+
+func stevedorWorkerID() string {
+	if v := strings.TrimSpace(os.Getenv("STEVEDOR_WORKER")); v != "" {
+		return v
+	}
+	if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+		return strings.TrimSpace(h)
+	}
+	return "stevedor"
+}
 
 // Rutter owns desired ordering. The daemon owns actual state and checkpoints.
 type queueControl struct {
@@ -53,7 +65,7 @@ func (r *rutterClient) queueSync() error {
 		return err
 	}
 	var response struct{ Controls []queueControl }
-	err = r.call("queue", map[string]any{"jobs": list, "slots": activeSlots()}, func(d *json.Decoder) error { return d.Decode(&response) })
+	err = r.call("queue", map[string]any{"worker": stevedorWorkerID(), "jobs": list, "slots": activeSlots()}, func(d *json.Decoder) error { return d.Decode(&response) })
 	if err != nil || len(response.Controls) == 0 {
 		return err
 	}
