@@ -177,7 +177,24 @@ func extractNamed(src, dst string, expected int, name string) (string, error) {
 	return path, err
 }
 
+func rarIsSeekableSingle(src string) bool {
+	files, err := rar.List(src, rar.SkipCheck, rar.MaxDictionarySize(256<<20))
+	if err != nil || len(files) != 1 {
+		return false
+	}
+	f, err := files[0].Open()
+	if err != nil {
+		return false
+	}
+	_, ok := f.(io.ReadSeeker)
+	f.Close()
+	return ok
+}
+
 func extractMember(src, dst string, expected int, name string) (string, string, error) {
+	if dst == "" && expected > 1 && !rarIsSeekableSingle(src) {
+		return "", "", refused("extract.virtual_storage", name, nil)
+	}
 	r, e := rar.OpenReader(src, rar.MaxDictionarySize(256<<20))
 	if errors.Is(e, rar.ErrArchiveEncrypted) {
 		return "", "", password

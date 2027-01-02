@@ -333,12 +333,14 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		if e = disk(st.Size()); e != nil {
+		if e = disk(max(st.Size(), j.contentBytes)); e != nil {
 			return "", e
 		}
 		tmp := j.dir + "/building"
+		_ = os.RemoveAll(tmp)
 		e = j.packageFile(ctx, src, tmp)
 		if errors.Is(e, unsupported) && strings.HasSuffix(src, ".rar") {
+			_ = os.RemoveAll(tmp)
 			path, member, err := extractMember(src, j.dir+"/media", max(1, j.volumes), j.sourceName)
 			if err != nil {
 				return "", err
@@ -349,6 +351,7 @@ func (j job) media(ctx context.Context, src string) (string, error) {
 			e = j.packageFile(ctx, path, tmp)
 		}
 		if e != nil {
+			_ = os.RemoveAll(tmp)
 			return "", e
 		}
 		if e = os.Rename(tmp, out); e != nil {
