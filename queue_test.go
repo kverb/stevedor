@@ -1,0 +1,84 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+)
+
+func TestRemoteQueuePreemption(t *testing.T) {
+	fixture(t)
+	var control queueControl
+	r := remoteFixture(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/api/agent/queue" || req.Header.Get(agentHeader) != "fixture" {
+			w.WriteHeader(403)
+			return
+		}
+		var payload struct{ Jobs []queueStatus }
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || len(payload.Jobs) != 2 {
+			w.WriteHeader(400)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"controls": []queueControl{control}})
+	}))
+	for _, name := range []string{"first", "second"} {
+		c := assign()
+		c.CommandID, c.Acquisition, c.Attempt = name, name, name
+		accept(t, c)
+		_, err := db.Exec(`INSERT INTO rutter_attempts(origin,attempt,generation,request_id,job,phase)
+ SELECT ?,attempt,1,id,id,'active' FROM jobs WHERE attempt=?`, r.origin, name)
+		mustRemote(t, err)
+	}
+	running := map[int]bool{1: true}
+	first := job{id: 1}
+	mustRemote(t, first.stage("download"))
+	sync := func(version int64, paused, immediate bool) {
+		t.Helper()
+		control = queueControl{attemptKey: attemptKey{"second", 1}, Version: version, Rank: version, Paused: paused, Immediate: immediate}
+		mustRemote(t, r.queueSync())
+		mustRemote(t, reconcileQueue(r.origin, running, 1))
+	}
+	sync(1, false, false)
+	if first.active() != nil {
+		t.Fatal("front interrupted a download")
+	}
+	sync(2, false, true)
+	if first.active() != stopped {
+		t.Fatal("urgent job did not interrupt download")
+	}
+	delete(running, 1)
+	mustRemote(t, reconcileQueue(r.origin, running, 1))
+	j, err := pick(running, r.origin)
+	mustRemote(t, err)
+	if j.id != 2 || first.active() != nil {
+		t.Fatal("incorrect next job or stranded displaced download")
+	}
+	running[2] = true
+	mustRemote(t, j.stage("download"))
+	// A pause can arrive after reconciliation but before the next pick.
+	control = queueControl{attemptKey: attemptKey{"second", 1}, Version: 3, Rank: 3, Paused: true}
+	mustRemote(t, r.queueSync())
+	eligible, err := pick(nil, r.origin)
+	mustRemote(t, err)
+	if eligible.id != 1 {
+		t.Fatal("picked a job with an outstanding pause")
+	}
+	mustRemote(t, reconcileQueue(r.origin, running, 1))
+	sync(2, false, true)
+	if j.active() != stopped {
+		t.Fatal("stale command resumed a paused job")
+	}
+	delete(running, 2)
+	mustRemote(t, reconcileQueue(r.origin, running, 1))
+	next, err := pick(nil, r.origin)
+	mustRemote(t, err)
+	if next.id != 1 {
+		t.Fatal("operator pause lost")
+	}
+	running[1] = true
+	mustRemote(t, first.stage("package"))
+	sync(4, false, true)
+	if first.active() != nil || j.active() != nil {
+		t.Fatal("packaging interrupted or resume lost")
+	}
+}

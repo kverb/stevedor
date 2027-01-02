@@ -17,3 +17,8 @@ CREATE TRIGGER IF NOT EXISTS rutter_progress AFTER UPDATE OF state ON jobs BEGIN
   WHEN 'committing' THEN 5 ELSE 0 END)
  WHERE job=new.id;
 END;
+
+CREATE TABLE IF NOT EXISTS queue_control(
+ remote_id INTEGER PRIMARY KEY REFERENCES rutter_attempts(id) ON DELETE CASCADE,
+ version INTEGER NOT NULL, rank INTEGER NOT NULL, paused INTEGER NOT NULL,
+ immediate INTEGER NOT NULL);

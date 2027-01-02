@@ -92,17 +92,25 @@ func pick(running map[int]bool, origin string) (job, error) {
 	q := `SELECT id,generation,attempt,acquisition,nzb,EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id),
  coalesce((SELECT original_language FROM rutter_attempts WHERE job=jobs.id),'')
  FROM jobs WHERE state NOT IN ('complete','cancelled','failed','paused','committing')
+ AND (state NOT IN ('queued','download','waiting') OR NOT EXISTS(SELECT 1 FROM rutter_attempts a JOIN queue_control q ON q.remote_id=a.id WHERE a.job=jobs.id AND q.paused=1))
  AND NOT EXISTS(SELECT 1 FROM rutter_attempts WHERE job=jobs.id AND (origin<>? OR phase<>'active'))`
 	if len(skip) > 0 {
 		q += " AND id NOT IN (" + strings.Join(skip, ",") + ")"
 	}
-	e := db.QueryRow(q+" ORDER BY state='waiting',priority DESC,id LIMIT 1", origin).Scan(&j.id, &j.gen, &j.attempt, &j.acq, &j.nzb, &j.remote, &j.originalLanguage)
+	e := db.QueryRow(q+" ORDER BY state='waiting',coalesce((SELECT rank FROM queue_control q JOIN rutter_attempts a ON a.id=q.remote_id WHERE a.job=jobs.id),0) DESC,priority DESC,id LIMIT 1", origin).Scan(&j.id, &j.gen, &j.attempt, &j.acq, &j.nzb, &j.remote, &j.originalLanguage)
 	if e == nil && j.remote {
 		v, _ := liveProgress.LoadOrStore(j.attempt, &attemptProgress{})
 		j.progress = v.(*attemptProgress)
 		j.progress.update(downloading, 0, 1)
 	}
 	return j, e
+}
+func activeSlots() int {
+	maxJobs := number(os.Getenv("ACTIVE_JOBS"))
+	if maxJobs <= 0 || maxJobs > 8 {
+		maxJobs = 3
+	}
+	return int(maxJobs)
 }
 func daemon() {
 	gateway = newPool(connections())
@@ -115,10 +123,7 @@ func daemon() {
 		}
 		go r.run()
 	}
-	maxJobs := number(os.Getenv("ACTIVE_JOBS"))
-	if maxJobs <= 0 || maxJobs > 8 {
-		maxJobs = 3
-	}
+	maxJobs := activeSlots()
 	running := map[int]bool{}
 	done := make(chan int)
 	tick := time.NewTicker(time.Second)
@@ -136,7 +141,12 @@ func daemon() {
 	}
 	prune()
 	for {
-		for len(running) < int(maxJobs) {
+		if origin != "" {
+			if err := reconcileQueue(origin, running, maxJobs); err != nil {
+				log.Print(err)
+			}
+		}
+		for len(running) < maxJobs {
 			j, e := pick(running, origin)
 			if e == sql.ErrNoRows {
 				break

@@ -121,6 +121,9 @@ func (r *rutterClient) call(route string, body any, decode func(*json.Decoder) e
 		return fmt.Errorf("%s HTTP %d", route, resp.StatusCode)
 	}
 	limit := int64(65536)
+	if route == "queue" {
+		limit = 2 << 20
+	}
 	if body == nil {
 		// Up to 25 offers, allowing six bytes per escaped input byte.
 		limit = 25*(6*8<<20) + 65536
@@ -161,6 +164,7 @@ func (r *rutterClient) poll() error {
 func retryDelay(n int) time.Duration { return time.Second << min(n, 8) }
 
 func (r *rutterClient) run() {
+	go r.watchQueue()
 	go func() {
 		for failures := 0; ; {
 			delay := r.interval
@@ -279,6 +283,7 @@ func (r *rutterClient) advance(id int64) error {
 	}
 	e = r.call(route, report, func(d *json.Decoder) error {
 		var ack struct {
+			Control *queueControl
 			attemptKey
 			OK, Ignored bool
 			Request     int64 `json:"request_id"`
@@ -295,6 +300,17 @@ func (r *rutterClient) advance(id int64) error {
 		}
 		if route == "claim" && (ack.attemptKey != a.attemptKey || ack.Request != a.Request || ack.State != "claimed") {
 			return errors.New("claim identity mismatch")
+		}
+		if route == "claim" && ack.Control != nil {
+			tx, err := db.Begin()
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err = storeControl(tx, r.origin, *ack.Control); err != nil {
+				return err
+			}
+			return tx.Commit()
 		}
 		return nil
 	})
