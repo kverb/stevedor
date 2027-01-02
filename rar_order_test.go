@@ -75,3 +75,51 @@ func TestRAR5Order(t *testing.T) {
 		}
 	}
 }
+
+func makeRAR4Vol(first, splitBefore, splitAfter bool) []byte {
+	var b bytes.Buffer
+	b.WriteString("Rar!\x1a\x07\x00")
+	// Main archive header (13 bytes)
+	var mf uint16 = 0x0001 // MHD_VOLUME
+	if first {
+		mf |= 0x0100 // MHD_FIRSTVOLUME
+	}
+	b.Write([]byte{0, 0, 0x73, byte(mf), byte(mf >> 8), 13, 0, 0, 0, 0, 0, 0, 0})
+	// File header (7 bytes prefix)
+	var ff uint16
+	if splitBefore {
+		ff |= 0x0001
+	}
+	if splitAfter {
+		ff |= 0x0002
+	}
+	b.Write([]byte{0, 0, 0x74, byte(ff), byte(ff >> 8), 7, 0})
+	return b.Bytes()
+}
+
+func TestRAR4OrderAndOpaqueNames(t *testing.T) {
+	dir := t.TempDir()
+	base := dir + "/source"
+	// Write reversed: vol1=last, vol2=first
+	vLast := makeRAR4Vol(false, true, false)
+	vFirst := makeRAR4Vol(true, false, true)
+	if err := os.WriteFile(volumeName(base, 1, false), vLast, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(volumeName(base, 2, false), vFirst, 0600); err != nil {
+		t.Fatal(err)
+	}
+	firstPath, err := orderedRAR(base, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(firstPath)
+	if err != nil || !bytes.Equal(got, vFirst) {
+		t.Fatalf("expected orderedRAR to place RAR4 first volume at index 1")
+	}
+	for _, name := range []string{"a8f93bc2.1", "123456.bin", "abcdef012345.dat", "abcdef012345"} {
+		if !opaqueName.MatchString(name) {
+			t.Errorf("expected opaqueName to match %q", name)
+		}
+	}
+}

@@ -5,6 +5,8 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"errors"
+	"io/fs"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -14,11 +16,11 @@ import (
 
 // Only defer ambiguous, archive-shaped posts with a recovery index. Never
 // infer order from the subject, XML position, or relative file sizes.
-var opaqueName = regexp.MustCompile(`(?i)^[a-z0-9_-]{12,}(?:\.rar|\.[0-9]{2,4})?$`)
+var opaqueName = regexp.MustCompile(`(?i)^[a-z0-9_-]{6,}(?:\.[a-z0-9]{1,5})?$`)
 var namedPart = regexp.MustCompile(`(?i)^(.+)\.part([0-9]{1,5})\.rar$`)
 
 func (m manifest) canResolve(files []mediaFile, vols map[int][]segment) bool {
-	if m.legacyStem != "" || len(files) < 3 || len(files) > 1000 || len(vols) > 1 || (len(vols) == 1 && vols[1] == nil) {
+	if m.legacyStem != "" || len(files) < 1 || len(files) > 1000 || len(vols) > 1 || (len(vols) == 1 && vols[1] == nil) {
 		return false
 	}
 	var biggest, second int64
@@ -28,10 +30,13 @@ func (m manifest) canResolve(files []mediaFile, vols map[int][]segment) bool {
 		if metadataFile(f.Name) {
 			continue
 		}
+		if sampleVideo.MatchString(f.Name) {
+			return false
+		}
 		if !opaqueName.MatchString(f.Name) {
 			return false
 		}
-		if len(f.parts) == 1 {
+		if len(f.parts) >= 1 && len(f.parts) <= 16 {
 			hiddenIndex = true
 		}
 		if f.Bytes > biggest {
@@ -41,7 +46,13 @@ func (m manifest) canResolve(files []mediaFile, vols map[int][]segment) bool {
 		}
 		count++
 	}
-	return count >= 3 && second*10 >= biggest && (len(m.pars) > 0 || hiddenIndex)
+	if count == 0 || (len(m.pars) == 0 && !hiddenIndex) {
+		return false
+	}
+	if count < 3 {
+		return len(m.pars) > 0
+	}
+	return second*10 >= biggest
 }
 
 func unresolvedArchive(site string) error {
@@ -85,10 +96,12 @@ func archiveIndex(data []byte) map[volumeID]string {
 		if pkt.SetID != set || pkt.Type != par2.TypeFileDesc || len(b) <= 56 || !wanted[[16]byte(b)] {
 			continue
 		}
-		name := string(bytes.TrimRight(b[56:], "\x00"))
-		if name == "" || len(name) > 512 || strings.ContainsAny(name, "/\\\x00") {
+		rawName := string(bytes.TrimRight(b[56:], "\x00"))
+		clean := strings.TrimSuffix(strings.ReplaceAll(rawName, "\\", "/"), "/")
+		if clean == "" || len(rawName) > 512 || strings.ContainsAny(rawName, ":\x00") || !fs.ValidPath(clean) || clean == "." {
 			return nil
 		}
+		name := filepath.Base(clean)
 		id := volumeID{binary.LittleEndian.Uint64(b[48:]), [16]byte(b[32:])}
 		if out[id] != "" && out[id] != name {
 			return nil
@@ -114,18 +127,42 @@ func (j job) resolveVolumes(m *manifest) error {
 		return j.fetchArticle(&local, s)
 	}
 	if len(m.pars) == 0 {
-		// Some posts hide even the parity extensions. Require a complete,
-		// checksum-valid single-article index before probing the other files.
+		// Some posts hide even the parity extensions. Probe small opaque files
+		// (up to 16 articles) for PAR2 magic and assemble multi-article indexes.
 		for _, f := range m.opaque {
-			if len(f.parts) != 1 || metadataFile(f.Name) {
+			if len(f.parts) == 0 || len(f.parts) > 16 || metadataFile(f.Name) {
 				continue
 			}
-			p, e := read(f.parts[0])
+			sections := append([]segment(nil), f.parts...)
+			sort.Slice(sections, func(i, k int) bool { return sections[i].Number < sections[k].Number })
+			p, e := read(sections[0])
 			if e != nil {
 				return e
 			}
-			if index := archiveIndex(p.data); len(index) > 0 && bytes.HasPrefix(p.data, []byte("PAR2\x00PKT")) {
-				return m.bindVolumes(index, read)
+			if !bytes.HasPrefix(p.data, []byte("PAR2\x00PKT")) || p.total > 8<<20 {
+				continue
+			}
+			data := append([]byte(nil), p.data...)
+			total := p.total
+			ok := p.start == 0
+			for _, s := range sections[1:] {
+				if !ok {
+					break
+				}
+				partData, err := read(s)
+				if err != nil {
+					return err
+				}
+				if partData.start != int64(len(data)) || partData.total != total {
+					ok = false
+					break
+				}
+				data = append(data, partData.data...)
+			}
+			if ok && int64(len(data)) == total {
+				if index := archiveIndex(data); len(index) > 0 {
+					return m.bindVolumes(index, read)
+				}
 			}
 		}
 		return unresolvedArchive("archive.no_index")
